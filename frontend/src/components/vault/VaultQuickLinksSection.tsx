@@ -13,11 +13,16 @@ import {
   Eye,
   Edit2,
   Trash2,
+  Users,
+  Lock,
+  Sparkles,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
-import { QuickLink } from '../../types';
+import { QuickLink, User } from '../../types';
 import { api } from '../../services/api';
 import { confirmDialog } from '../DialogHost';
-import { CATEGORIAS_QUICKLINKS } from './VaultConstants';
+import { CATEGORIAS_QUICKLINKS, generateVaultPassword } from './VaultConstants';
 
 interface VaultQuickLinksSectionProps {
   isActive: boolean;
@@ -27,13 +32,15 @@ interface VaultQuickLinksSectionProps {
   setLinkSearch: (v: string) => void;
   linkCategoria: string;
   setLinkCategoria: (v: string) => void;
-  linkFilterScope: 'todos' | 'mis' | 'equipo' | 'global';
-  setLinkFilterScope: (v: 'todos' | 'mis' | 'equipo' | 'global') => void;
+  linkFilterScope: 'todos' | 'mis' | 'compartida' | 'equipo' | 'global';
+  setLinkFilterScope: (v: 'todos' | 'mis' | 'compartida' | 'equipo' | 'global') => void;
   autoHideFilteredCols: boolean;
   revealedLinkPwIds: Record<number, boolean>;
   copiedId: string | null;
+  isAdmin?: boolean;
   isAdminOrLeader?: boolean;
   currentUserId?: number;
+  users?: User[];
   onToggleRevealLinkPw: (id: number) => void;
   onCopyText: (
     textOrGetter: string | null | undefined | (() => string),
@@ -61,8 +68,10 @@ export const VaultQuickLinksSection: React.FC<VaultQuickLinksSectionProps> = ({
   autoHideFilteredCols,
   revealedLinkPwIds,
   copiedId,
+  isAdmin,
   isAdminOrLeader,
   currentUserId,
+  users = [],
   onToggleRevealLinkPw,
   onCopyText,
   getLinkPw,
@@ -72,6 +81,8 @@ export const VaultQuickLinksSection: React.FC<VaultQuickLinksSectionProps> = ({
   onShowToast,
 }) => {
   const [editingLink, setEditingLink] = useState<QuickLink | null>(null);
+  const [showLinkAdvancedFields, setShowLinkAdvancedFields] = useState<boolean>(false);
+  const [userPickerSearch, setUserPickerSearch] = useState('');
   const [linkFormData, setLinkFormData] = useState({
     titulo: '',
     url: '',
@@ -81,12 +92,30 @@ export const VaultQuickLinksSection: React.FC<VaultQuickLinksSectionProps> = ({
     color: '#0284C7',
     usuario: '',
     password: '',
-    visibilidad: 'personal' as 'personal' | 'equipo' | 'global',
+    visibilidad: 'personal' as 'personal' | 'compartida' | 'equipo' | 'global',
+    shared_with: [] as number[],
   });
+
+  const selectableUsers = useMemo(
+    () =>
+      users
+        .filter((u) => u.id !== currentUserId && u.is_active !== 0 && u.is_active !== false)
+        .filter((u) => {
+          const q = userPickerSearch.trim().toLowerCase();
+          if (!q) return true;
+          return (
+            u.full_name.toLowerCase().includes(q) ||
+            u.username.toLowerCase().includes(q) ||
+            (u.team_name || '').toLowerCase().includes(q)
+          );
+        }),
+    [users, currentUserId, userPickerSearch]
+  );
 
   const filteredLinks = useMemo(() => {
     return links.filter((link) => {
       if (linkFilterScope === 'mis' && link.user_id !== currentUserId) return false;
+      if (linkFilterScope === 'compartida' && link.visibilidad !== 'compartida') return false;
       if (linkFilterScope === 'equipo' && link.visibilidad !== 'equipo') return false;
       if (linkFilterScope === 'global' && link.visibilidad !== 'global') return false;
       return true;
@@ -105,19 +134,24 @@ export const VaultQuickLinksSection: React.FC<VaultQuickLinksSectionProps> = ({
   }, [autoHideFilteredCols, isCategoriaFiltered, isScopeFiltered]);
 
   const handleOpenLinkModal = (link?: QuickLink) => {
+    setUserPickerSearch('');
     if (link) {
       setEditingLink(link);
       setLinkFormData({
         titulo: link.titulo,
-        url: link.url,
+        url: link.url || '',
         categoria: link.categoria || 'General',
         descripcion: link.descripcion || '',
         icono: link.icono || 'Link',
         color: link.color || '#0284C7',
         usuario: link.usuario || '',
         password: link.password || '',
-        visibilidad: (link.visibilidad as 'personal' | 'equipo' | 'global') || 'personal',
+        visibilidad: (link.visibilidad as 'personal' | 'compartida' | 'equipo' | 'global') || 'personal',
+        shared_with: link.shared_with || [],
       });
+      setShowLinkAdvancedFields(
+        Boolean((link.descripcion || '').trim() || (link.categoria && link.categoria !== 'General'))
+      );
     } else {
       setEditingLink(null);
       setLinkFormData({
@@ -130,16 +164,31 @@ export const VaultQuickLinksSection: React.FC<VaultQuickLinksSectionProps> = ({
         usuario: '',
         password: '',
         visibilidad: 'personal',
+        shared_with: [],
       });
+      setShowLinkAdvancedFields(false);
     }
     setIsLinkModalOpen(true);
+  };
+
+  const toggleSharedUser = (targetUid: number) => {
+    setLinkFormData((prev) => ({
+      ...prev,
+      shared_with: prev.shared_with.includes(targetUid)
+        ? prev.shared_with.filter((id) => id !== targetUid)
+        : [...prev.shared_with, targetUid],
+    }));
   };
 
   const handleSaveLink = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentUserId) return;
-    if (!linkFormData.titulo.trim() || !linkFormData.url.trim()) {
-      onShowToast?.('Título y URL son obligatorios', 'error');
+    if (!linkFormData.titulo.trim()) {
+      onShowToast?.('El título del acceso directo es obligatorio', 'error');
+      return;
+    }
+    if (linkFormData.visibilidad === 'compartida' && linkFormData.shared_with.length === 0) {
+      onShowToast?.('Selecciona al menos un compañero para compartir este acceso', 'error');
       return;
     }
     try {
@@ -204,7 +253,7 @@ export const VaultQuickLinksSection: React.FC<VaultQuickLinksSectionProps> = ({
               </select>
 
               <div className="inline-flex rounded-xl bg-slate-100 dark:bg-[#1A1E29] p-0.5 border border-slate-200 dark:border-white/10 text-xs font-medium overflow-x-auto max-w-full">
-                {(['todos', 'mis', 'equipo', 'global'] as const).map((scope) => (
+                {(['todos', 'mis', 'compartida', 'equipo', 'global'] as const).map((scope) => (
                   <button
                     key={scope}
                     type="button"
@@ -219,6 +268,8 @@ export const VaultQuickLinksSection: React.FC<VaultQuickLinksSectionProps> = ({
                       ? 'Todos'
                       : scope === 'mis'
                       ? 'Mis Enlaces'
+                      : scope === 'compartida'
+                      ? 'Compartidos'
                       : scope === 'equipo'
                       ? 'Equipo'
                       : 'Global'}
@@ -264,6 +315,8 @@ export const VaultQuickLinksSection: React.FC<VaultQuickLinksSectionProps> = ({
                     <span>
                       {linkFilterScope === 'mis'
                         ? 'Mis Enlaces'
+                        : linkFilterScope === 'compartida'
+                        ? 'Compartidos'
                         : linkFilterScope === 'equipo'
                         ? 'Equipo'
                         : 'Global'}
@@ -332,8 +385,13 @@ export const VaultQuickLinksSection: React.FC<VaultQuickLinksSectionProps> = ({
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               {filteredLinks.map((link) => {
-                const canManage = isAdminOrLeader || link.user_id === currentUserId;
+                const canManage =
+                  link.can_manage ??
+                  (link.user_id === currentUserId ||
+                    (Boolean(isAdmin) && (link.visibilidad === 'equipo' || link.visibilidad === 'global')));
+                const isOwn = link.user_id === currentUserId;
                 const isPwRevealed = Boolean(revealedLinkPwIds[link.id]);
+                const sharedNames = link.shared_with_names || [];
 
                 return (
                   <div
@@ -361,9 +419,24 @@ export const VaultQuickLinksSection: React.FC<VaultQuickLinksSectionProps> = ({
                           </div>
                         </div>
                         {(!autoHideFilteredCols || !isScopeFiltered) && (
-                          <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-md border bg-slate-100 dark:bg-[#1E222D] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10 shrink-0">
+                          <span
+                            title={
+                              link.visibilidad === 'compartida' && sharedNames.length > 0
+                                ? `Compartido con: ${sharedNames.join(', ')}`
+                                : undefined
+                            }
+                            className={`text-[10px] uppercase font-bold px-2 py-0.5 rounded-md border shrink-0 ${
+                              link.visibilidad === 'compartida'
+                                ? 'bg-sky-50 dark:bg-sky-500/10 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-500/25'
+                                : 'bg-slate-100 dark:bg-[#1E222D] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10'
+                            }`}
+                          >
                             {link.visibilidad === 'personal'
                               ? 'Personal'
+                              : link.visibilidad === 'compartida'
+                              ? isOwn
+                                ? `Compartido (${link.shared_with?.length || 0})`
+                                : `De ${(link.author_name || 'Compañero').split(' ')[0]}`
                               : link.visibilidad === 'equipo'
                               ? 'Equipo'
                               : 'Global'}
@@ -464,15 +537,21 @@ export const VaultQuickLinksSection: React.FC<VaultQuickLinksSectionProps> = ({
                         )}
                       </div>
 
-                      <a
-                        href={link.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-50 dark:bg-sky-500/10 hover:bg-sky-600 dark:hover:bg-sky-600 text-sky-700 dark:text-sky-300 hover:text-white text-xs font-semibold border border-sky-200 dark:border-sky-500/25 transition-colors"
-                      >
-                        <span>Abrir</span>
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
+                      {link.url?.trim() && (
+                        <a
+                          href={
+                            /^(https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|\/)/i.test(link.url.trim())
+                              ? link.url.trim()
+                              : `https://${link.url.trim()}`
+                          }
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-50 dark:bg-sky-500/10 hover:bg-sky-600 dark:hover:bg-sky-600 text-sky-700 dark:text-sky-300 hover:text-white text-xs font-semibold border border-sky-200 dark:border-sky-500/25 transition-colors"
+                        >
+                          <span>Abrir</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      )}
                     </div>
                   </div>
                 );
@@ -515,19 +594,21 @@ export const VaultQuickLinksSection: React.FC<VaultQuickLinksSectionProps> = ({
                 <input
                   type="text"
                   required
-                  placeholder="ej. Google Workspace, Jira"
+                  placeholder="ej. Google Workspace, Jira, Acceso VPN"
                   value={linkFormData.titulo}
                   onChange={(e) => setLinkFormData({ ...linkFormData, titulo: e.target.value })}
                   className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  autoFocus={!editingLink}
                 />
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">URL / Enlace *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  URL / Enlace <span className="text-[10px] font-normal text-slate-400">(opcional)</span>
+                </label>
                 <input
                   type="text"
-                  required
-                  placeholder="ej. https://mail.empresa.pe"
+                  placeholder="ej. https://mail.empresa.pe (opcional)"
                   value={linkFormData.url}
                   onChange={(e) => setLinkFormData({ ...linkFormData, url: e.target.value })}
                   className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
@@ -536,66 +617,188 @@ export const VaultQuickLinksSection: React.FC<VaultQuickLinksSectionProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Categoría</label>
-                  <select
-                    value={linkFormData.categoria}
-                    onChange={(e) => setLinkFormData({ ...linkFormData, categoria: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  >
-                    {CATEGORIAS_QUICKLINKS.filter((c) => c !== 'Todas').map((cat) => (
-                      <option key={cat} value={cat}>
-                        {cat}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Visibilidad</label>
-                  <select
-                    value={linkFormData.visibilidad}
-                    onChange={(e) => setLinkFormData({ ...linkFormData, visibilidad: e.target.value as any })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  >
-                    <option value="personal">Solo para mí</option>
-                    <option value="equipo">Compartido con Equipo</option>
-                    {isAdminOrLeader && <option value="global">Global (Toda la Empresa)</option>}
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Descripción</label>
-                <input
-                  type="text"
-                  placeholder="Detalles útiles"
-                  value={linkFormData.descripcion}
-                  onChange={(e) => setLinkFormData({ ...linkFormData, descripcion: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
-              </div>
-
-              <div className="pt-2 border-t border-slate-200/80 dark:border-white/[0.08] space-y-2">
-                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 block">
-                  Credenciales de acceso rápido (Opcional)
-                </span>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Usuario / Email <span className="text-[10px] font-normal text-slate-400">(opcional)</span>
+                  </label>
                   <input
                     type="text"
-                    placeholder="Usuario / Email"
+                    placeholder="Usuario o correo"
                     value={linkFormData.usuario}
                     onChange={(e) => setLinkFormData({ ...linkFormData, usuario: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 text-xs"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 text-xs font-mono"
                   />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="font-medium text-slate-700 dark:text-slate-300">
+                      Contraseña <span className="text-[10px] font-normal text-slate-400">(opcional)</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLinkFormData({ ...linkFormData, password: generateVaultPassword(14) });
+                        onShowToast?.('Contraseña generada', 'info');
+                      }}
+                      className="text-sky-600 dark:text-sky-400 hover:underline text-[11px] font-semibold flex items-center gap-0.5 cursor-pointer"
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>Generar</span>
+                    </button>
+                  </div>
                   <input
                     type="text"
-                    placeholder={editingLink ? 'Dejar vacío para conservar clave actual' : 'Contraseña'}
+                    placeholder={editingLink ? 'Vacío = conservar clave actual' : 'Opcional'}
                     value={linkFormData.password || ''}
                     onChange={(e) => setLinkFormData({ ...linkFormData, password: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 text-xs"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 text-xs font-mono"
                   />
                 </div>
               </div>
+
+              {/* Visibilidad con botones rápidos */}
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1.5">Visibilidad</label>
+                <div className={`grid gap-1.5 ${isAdminOrLeader ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'}`}>
+                  {(
+                    [
+                      { id: 'personal', label: 'Personal' },
+                      { id: 'compartida', label: 'Compartir' },
+                      { id: 'equipo', label: 'Equipo' },
+                      ...(isAdminOrLeader ? [{ id: 'global' as const, label: 'Global' }] : []),
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setLinkFormData({ ...linkFormData, visibilidad: opt.id })}
+                      className={`px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
+                        linkFormData.visibilidad === opt.id
+                          ? 'bg-sky-50 dark:bg-sky-500/15 border-sky-400 dark:border-sky-500/50 text-sky-700 dark:text-sky-300'
+                          : 'bg-slate-50 dark:bg-[#1E222D] border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {linkFormData.visibilidad === 'compartida' && (
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#1A1E29] border border-slate-200 dark:border-white/10 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                      <Users className="w-3.5 h-3.5 text-sky-500" />
+                      <span>Elegir compañeros (solo lectura)</span>
+                    </span>
+                    <span className="text-[11px] font-semibold text-sky-600 dark:text-sky-400">
+                      {linkFormData.shared_with.length} selec.
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    value={userPickerSearch}
+                    onChange={(e) => setUserPickerSearch(e.target.value)}
+                    placeholder="Buscar compañero..."
+                    className="w-full px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#12151E] border border-slate-200 dark:border-white/10 text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-sky-500"
+                  />
+                  <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                    {selectableUsers.length === 0 ? (
+                      <p className="text-[11px] text-slate-400 py-2 text-center">No hay usuarios disponibles</p>
+                    ) : (
+                      selectableUsers.map((u) => {
+                        const checked = linkFormData.shared_with.includes(u.id);
+                        return (
+                          <label
+                            key={u.id}
+                            className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer transition-colors ${
+                              checked
+                                ? 'bg-sky-50 dark:bg-sky-500/15 text-sky-800 dark:text-sky-200'
+                                : 'hover:bg-slate-100 dark:hover:bg-white/[0.04] text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleSharedUser(u.id)}
+                                className="rounded border-slate-300 text-sky-600 focus:ring-sky-500 cursor-pointer"
+                              />
+                              <span className="truncate font-medium">{u.full_name}</span>
+                            </div>
+                            {u.team_name && (
+                              <span className="text-[10px] text-slate-400 shrink-0">{u.team_name}</span>
+                            )}
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {linkFormData.visibilidad === 'personal' && (
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  <Lock className="w-3 h-3 shrink-0" />
+                  <span>Privacidad estricta: solo tú puedes ver este acceso y su contraseña.</span>
+                </div>
+              )}
+
+              {(() => {
+                const extraCount = [
+                  linkFormData.categoria !== 'General' ? linkFormData.categoria : '',
+                  linkFormData.descripcion,
+                ].filter((v) => Boolean(String(v || '').trim())).length;
+
+                return (
+                  <div className="border border-slate-200/80 dark:border-white/[0.08] rounded-xl overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowLinkAdvancedFields((v) => !v)}
+                      className="w-full flex items-center justify-between px-3 py-2 bg-slate-50/80 dark:bg-[#1A1E29] text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.05] transition-colors cursor-pointer"
+                    >
+                      <span>
+                        Categoría y notas (opcional)
+                        {extraCount > 0 ? ` · ${extraCount} con datos` : ''}
+                      </span>
+                      {showLinkAdvancedFields ? (
+                        <ChevronUp className="w-4 h-4 text-slate-400" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4 text-slate-400" />
+                      )}
+                    </button>
+
+                    {showLinkAdvancedFields && (
+                      <div className="p-3 space-y-3 bg-white dark:bg-[#161922]">
+                        <div>
+                          <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Categoría</label>
+                          <select
+                            value={linkFormData.categoria}
+                            onChange={(e) => setLinkFormData({ ...linkFormData, categoria: e.target.value })}
+                            className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                          >
+                            {CATEGORIAS_QUICKLINKS.filter((c) => c !== 'Todas').map((cat) => (
+                              <option key={cat} value={cat}>
+                                {cat}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Descripción / Notas</label>
+                          <input
+                            type="text"
+                            placeholder="Detalles útiles"
+                            value={linkFormData.descripcion}
+                            onChange={(e) => setLinkFormData({ ...linkFormData, descripcion: e.target.value })}
+                            className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="pt-3 flex items-center justify-end gap-2 border-t border-slate-200/80 dark:border-white/[0.08]">
                 <button

@@ -68,6 +68,7 @@ interface ActividadesListaProps {
   isJornadaClosed?: boolean;
   notasRecordatorio?: Nota[];
   onOpenNotaContext?: (notaId: number) => void;
+  onMoveToNota?: (actividad: Actividad, index: number) => void;
 }
 
 export const ActividadesLista: React.FC<ActividadesListaProps> = ({
@@ -91,6 +92,7 @@ export const ActividadesLista: React.FC<ActividadesListaProps> = ({
   isJornadaClosed = false,
   notasRecordatorio = [],
   onOpenNotaContext,
+  onMoveToNota,
 }) => {
   const dateInputRef = useRef<HTMLInputElement>(null);
   // Modal states
@@ -934,6 +936,7 @@ export const ActividadesLista: React.FC<ActividadesListaProps> = ({
                   const hasChildLinks =
                     act.id !== undefined && act.id !== null && childTasksMap.has(Number(act.id));
                   const hasLinkedNotas = (act.notas_vinculadas?.length || 0) > 0;
+                  const isPausedRollover = Boolean(act.rollover_dismissed && act.estado !== 'completada');
                   const hasMetaRow =
                     Boolean(act.parent_task_id) ||
                     hasChildLinks ||
@@ -941,7 +944,8 @@ export const ActividadesLista: React.FC<ActividadesListaProps> = ({
                     evidenceCount > 0 ||
                     Boolean(act.comentarios) ||
                     Boolean(act.created_by_name) ||
-                    hasLinkedNotas;
+                    hasLinkedNotas ||
+                    isPausedRollover;
 
                   return (
                     <tr
@@ -1098,6 +1102,15 @@ export const ActividadesLista: React.FC<ActividadesListaProps> = ({
                                     <span className="truncate max-w-[140px]">{nota.titulo}</span>
                                   </button>
                                 ))}
+
+                              {isPausedRollover && (
+                                <span
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-300 font-medium"
+                                  title="El arrastre diario automático está pausado porque fue movida a Notas"
+                                >
+                                  Arrastre pausado
+                                </span>
+                              )}
                             </div>
                           )}
 
@@ -1153,6 +1166,17 @@ export const ActividadesLista: React.FC<ActividadesListaProps> = ({
 
                       <td className="py-3.5 px-3 text-right whitespace-nowrap align-top" onClick={(e) => e.stopPropagation()}>
                         <div className="flex items-center justify-end gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity">
+                          {onMoveToNota && act.estado !== 'completada' && typeof act.id === 'number' && (
+                            <button
+                              type="button"
+                              onClick={() => onMoveToNota(act, index)}
+                              className="p-1.5 text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-500/10 rounded-md transition-colors cursor-pointer"
+                              title="Mover a Nota (pausar arrastre)"
+                            >
+                              <StickyNote className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+
                           <button
                             type="button"
                             onClick={() => handleOpenEditModal(act, index)}
@@ -1277,6 +1301,11 @@ export const ActividadesLista: React.FC<ActividadesListaProps> = ({
                         <span>{act.notas_vinculadas!.length}</span>
                       </button>
                     )}
+                    {act.rollover_dismissed && act.estado !== 'completada' && (
+                      <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-medium">
+                        Arrastre pausado
+                      </span>
+                    )}
                   </div>
 
                   {/* 3. Status + Touch Actions Footer */}
@@ -1303,6 +1332,16 @@ export const ActividadesLista: React.FC<ActividadesListaProps> = ({
                     </div>
 
                     <div className="flex items-center gap-0.5">
+                      {onMoveToNota && act.estado !== 'completada' && typeof act.id === 'number' && (
+                        <button
+                          type="button"
+                          onClick={() => onMoveToNota(act, index)}
+                          className="w-9 h-9 flex items-center justify-center text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-500/10 rounded-lg transition-colors cursor-pointer"
+                          title="Mover a Nota (pausar arrastre)"
+                        >
+                          <StickyNote className="w-4 h-4" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => handleOpenEditModal(act, index)}
@@ -1350,6 +1389,7 @@ export const ActividadesLista: React.FC<ActividadesListaProps> = ({
           handleNavigateToRef(refId, tipo);
         }}
         onOpenNotaContext={onOpenNotaContext}
+        onMoveToNota={onMoveToNota}
       />
 
       {/* MODAL 2: Creation & Edition Modal */}

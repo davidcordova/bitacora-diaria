@@ -47,6 +47,7 @@ interface KanbanBoardProps {
   onApproveActivity?: (index: number) => void;
   onRejectActivity?: (index: number) => void;
   onOpenNotaContext?: (notaId: number) => void;
+  onMoveToNota?: (actividad: Actividad, index: number) => void;
 }
 
 interface ColumnConfig {
@@ -110,6 +111,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
   onApproveActivity,
   onRejectActivity,
   onOpenNotaContext,
+  onMoveToNota,
 }) => {
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
@@ -448,13 +450,21 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
                               −{formatDuration(discountedMin)} int.
                             </span>
                           )}
-                          {!isCompleted && timeInfo.isStalled && (
+                          {!isCompleted && !act.rollover_dismissed && timeInfo.isStalled && (
                             <span
                               className="inline-flex items-center gap-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400"
                               title={timeInfo.tooltip}
                             >
                               <AlertTriangle className="w-3 h-3 shrink-0" />
                               <span>{timeInfo.label}</span>
+                            </span>
+                          )}
+                          {!isCompleted && act.rollover_dismissed && (
+                            <span
+                              className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[10px] font-medium"
+                              title="El arrastre diario automático está pausado"
+                            >
+                              Pausada
                             </span>
                           )}
                         </div>
@@ -464,6 +474,16 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
                             className="flex items-center gap-1.5 sm:gap-0.5 shrink-0"
                             onClick={(e) => e.stopPropagation()}
                           >
+                            {onMoveToNota && !isCompleted && typeof act.id === 'number' && (
+                              <button
+                                type="button"
+                                onClick={() => onMoveToNota(act, index)}
+                                title="Mover a Nota (pausar arrastre)"
+                                className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-1 text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 rounded hover:bg-amber-50 dark:hover:bg-amber-500/10 transition-colors cursor-pointer flex items-center justify-center"
+                              >
+                                <StickyNote className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                             {canEditItems && (
                               <button
                                 type="button"
@@ -682,6 +702,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
           handleNavigateToRef(refId, tipo);
         }}
         onOpenNotaContext={onOpenNotaContext}
+        onMoveToNota={onMoveToNota}
       />
 
       {/* MODAL INSPECCIÓN DE TAREA VINCULADA / ORIGEN */}

@@ -1,5 +1,7 @@
+import html
 import json
 import logging
+import re
 import time
 from flask import Blueprint, request, jsonify, g
 
@@ -14,7 +16,11 @@ from helpers import (
     _sync_note_activity_links,
 )
 from routes.system_routes import normalize_client_name
-from activity_lifecycle import recalculate_bitacora_durations, propagate_completion_across_lineage
+from activity_lifecycle import (
+    recalculate_bitacora_durations,
+    propagate_completion_across_lineage,
+    dismiss_activity_rollover_chain,
+)
 
 logger = logging.getLogger('bitacora.notas')
 notas_bp = Blueprint('notas_routes', __name__)
@@ -921,7 +927,15 @@ def convertir_nota_en_actividad(nota_id):
             descripcion = f"[{nota['titulo']}] {matched_item['texto']}"
         else:
             body_html = (nota['contenido'] or '').strip()
-            descripcion = f"<p><strong>{nota['titulo']}</strong></p>{body_html}" if body_html else nota['titulo']
+            if body_html:
+                body_plain = strip_html_text(body_html).lower()
+                title_plain = (nota['titulo'] or '').strip().lower()
+                if body_plain and body_plain == title_plain:
+                    descripcion = body_html
+                else:
+                    descripcion = f"<p><strong>{html.escape(nota['titulo'])}</strong></p>{body_html}"
+            else:
+                descripcion = nota['titulo']
 
     para_cliente = normalize_client_name(data.get('para_cliente') if 'para_cliente' in data else (nota['para_cliente'] or ''))
     tipo_trabajo = (data.get('tipo_trabajo') or ('Desarrollo' if nota['tipo_nota'] == 'tecnica' else 'Gestión / Coordinación')).strip()
@@ -963,7 +977,8 @@ def convertir_nota_en_actividad(nota_id):
         (bitacora_id,),
     ).fetchone()[0]
 
-    ev_json = json.dumps(sanitize_evidencias(data.get('evidencias', []), descripcion))
+    raw_evidencias = data['evidencias'] if 'evidencias' in data else nota['evidencias']
+    ev_json = json.dumps(sanitize_evidencias(raw_evidencias, descripcion))
     cursor.execute(
         '''
         INSERT INTO actividades (
@@ -1012,6 +1027,215 @@ def convertir_nota_en_actividad(nota_id):
         "actividad": created_act,
         "nota": updated_nota,
         "bitacora_id": bitacora_id,
+        "bitacora_actividades": enriched_acts,
+        "tiempo_total_min": b_info['tiempo_total_min'] if b_info else 0,
+    }), 201
+
+
+def _slugify_tag(raw_text):
+    slug = re.sub(r'[^a-z0-9]+', '-', str(raw_text or '').strip().lower()).strip('-')
+    return slug[:30]
+
+
+@notas_bp.route('/api/actividades/<int:act_id>/convertir-a-nota', methods=['POST', 'OPTIONS'])
+def convertir_actividad_en_nota(act_id):
+    """Convierte una actividad (p. ej. 'Por iniciar' arrastrada varios días) en Nota y pausa su rollover."""
+    if request.method == 'OPTIONS':
+        return jsonify({}), 200
+
+    conn = get_db()
+    cursor = conn.cursor()
+    user = _get_acting_user(cursor)
+    if not user:
+        conn.close()
+        return jsonify({"error": "Usuario no autenticado"}), 401
+
+    act = cursor.execute(
+        '''
+        SELECT a.*, b.user_id AS owner_user_id, b.colaborador AS bitacora_colaborador, b.fecha AS bitacora_fecha
+        FROM actividades a
+        JOIN bitacoras b ON a.bitacora_id = b.id
+        WHERE a.id = ? AND (a.is_deleted IS NULL OR a.is_deleted = 0)
+        ''',
+        (act_id,),
+    ).fetchone()
+    if not act:
+        conn.close()
+        return jsonify({"error": "Actividad no encontrada"}), 404
+
+    if not user_can_access_owner(user, act['owner_user_id']):
+        conn.close()
+        return jsonify({"error": "Sin permiso para mover esta actividad a Notas"}), 403
+
+    data = request.get_json() or {}
+    now_peru = get_peru_now_str()
+    owner_uid = int(act['owner_user_id']) if act['owner_user_id'] else int(user['id'])
+
+    plain_desc = strip_html_text(act['descripcion'] or '')
+    titulo = (data.get('titulo') or '').strip()
+    if not titulo:
+        first_line = next((ln.strip() for ln in plain_desc.splitlines() if ln.strip()), '')
+        if first_line:
+            titulo = (first_line[:117] + '...') if len(first_line) > 120 else first_line
+        else:
+            titulo = 'Actividad postergada'
+    titulo = titulo[:250]
+
+    raw_contenido = data.get('contenido')
+    if isinstance(raw_contenido, str) and strip_html_text(raw_contenido):
+        contenido = raw_contenido
+    else:
+        contenido = (act['descripcion'] or '').strip()
+        comentarios_txt = (act['comentarios'] or '').strip()
+        if comentarios_txt:
+            safe_com = html.escape(comentarios_txt).replace('\n', '<br />')
+            contenido = f"{contenido}<p><strong>Comentarios:</strong> {safe_com}</p>" if contenido else f"<p><strong>Comentarios:</strong> {safe_com}</p>"
+
+    tipo_trabajo_raw = (act['tipo_trabajo'] or '').strip()
+    tipo_trabajo_lower = tipo_trabajo_raw.lower()
+    default_tipo = 'tecnica' if any(k in tipo_trabajo_lower for k in ('desarrollo', 'soporte', 'infra')) else 'apunte'
+    tipo_nota = (data.get('tipo_nota') or default_tipo).strip().lower()
+    if tipo_nota not in VALID_TIPOS_NOTA:
+        tipo_nota = default_tipo
+
+    visibilidad = (data.get('visibilidad') or 'personal').strip().lower()
+    if visibilidad not in VALID_VISIBILIDAD:
+        visibilidad = 'personal'
+
+    team_id = None
+    if visibilidad == 'equipo':
+        req_tid = data.get('team_id')
+        if req_tid and str(req_tid).isdigit():
+            team_id = int(req_tid)
+        else:
+            u_row = cursor.execute("SELECT team_id FROM users WHERE id = ?", (owner_uid,)).fetchone()
+            team_id = u_row['team_id'] if u_row else None
+
+    if visibilidad == 'compartida':
+        sw_source = data.get('shared_with') if 'shared_with' in data else _parse_json_list(act['shared_with'])
+        shared_with = _normalize_shared_with(sw_source, owner_uid)
+    else:
+        shared_with = []
+
+    para_cliente = normalize_client_name(
+        data['para_cliente'] if 'para_cliente' in data else (act['para_cliente'] or '')
+    )
+
+    if 'etiquetas' in data:
+        etiquetas = _normalize_etiquetas(data.get('etiquetas'))
+    else:
+        default_tags = ['por-iniciar']
+        tipo_slug = _slugify_tag(tipo_trabajo_raw)
+        if tipo_slug:
+            default_tags.append(tipo_slug)
+        etiquetas = _normalize_etiquetas(default_tags)
+
+    color_acento = (data.get('color_acento') or 'amber').strip().lower()
+    if color_acento not in VALID_COLORES:
+        color_acento = 'amber'
+
+    is_pinned = 1 if data.get('is_pinned') else 0
+    fecha_recordatorio = (data.get('fecha_recordatorio') or '').strip()[:10] or None
+    evidencias = sanitize_evidencias(act['evidencias'], contenido)
+
+    cursor.execute(
+        '''
+        INSERT INTO notas (
+            user_id, team_id, titulo, contenido, tipo_nota, checklist_json,
+            para_cliente, etiquetas, color_acento, visibilidad, shared_with,
+            evidencias, estado, is_pinned, fecha_recordatorio, is_deleted,
+            created_by_user_id, updated_by_user_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, 'activa', ?, ?, 0, ?, ?, ?, ?)
+        ''',
+        (
+            owner_uid, team_id, titulo, contenido, tipo_nota,
+            para_cliente, json.dumps(etiquetas), color_acento, visibilidad, json.dumps(shared_with),
+            json.dumps(evidencias), is_pinned, fecha_recordatorio,
+            user['id'], user['id'], now_peru, now_peru,
+        ),
+    )
+    nota_id = cursor.lastrowid
+
+    # Regla de protección de horas trabajadas
+    duracion_actual = int(act['duracion_min'] or 0)
+    req_accion = (data.get('accion_actividad') or 'auto').strip().lower()
+    if req_accion not in ('auto', 'retirar', 'pausar'):
+        req_accion = 'auto'
+
+    if duracion_actual > 0:
+        accion = 'pausar'
+    elif req_accion == 'pausar':
+        accion = 'pausar'
+    else:
+        accion = 'retirar'
+
+    dismiss_activity_rollover_chain(
+        cursor,
+        act_id,
+        owner_uid=owner_uid,
+        owner_colab=act['bitacora_colaborador'],
+        fecha=act['bitacora_fecha'],
+        descripcion=act['descripcion'],
+    )
+
+    if accion == 'retirar':
+        cursor.execute(
+            '''
+            UPDATE actividades
+            SET is_deleted = 1,
+                deleted_at = ?,
+                rollover_dismissed = 1,
+                last_stagnant_notified_at = NULL,
+                updated_at = ?,
+                updated_by_user_id = ?
+            WHERE id = ?
+            ''',
+            (now_peru, now_peru, user['id'], act_id),
+        )
+        recalculate_bitacora_durations(cursor, act['bitacora_id'], fecha=act['bitacora_fecha'], now_peru=now_peru)
+        accion_aplicada = 'retirada'
+    else:
+        cursor.execute(
+            '''
+            UPDATE actividades
+            SET rollover_dismissed = 1,
+                last_stagnant_notified_at = NULL,
+                updated_at = ?,
+                updated_by_user_id = ?
+            WHERE id = ?
+            ''',
+            (now_peru, user['id'], act_id),
+        )
+        cursor.execute(
+            '''
+            INSERT OR IGNORE INTO nota_actividad_vinculos
+                (nota_id, actividad_id, tipo_relacion, created_by, created_at)
+            VALUES (?, ?, 'origen_actividad', ?, ?)
+            ''',
+            (nota_id, act_id, user['id'], now_peru),
+        )
+        accion_aplicada = 'pausada'
+
+    conn.commit()
+    b_info = cursor.execute("SELECT tiempo_total_min FROM bitacoras WHERE id = ?", (act['bitacora_id'],)).fetchone()
+    users_map = {u['id']: u['full_name'] for u in cursor.execute("SELECT id, full_name FROM users").fetchall()}
+    enriched_acts = fetch_enriched_bitacora_activities(
+        cursor, act['bitacora_id'], fecha=act['bitacora_fecha'], users_map=users_map
+    )
+    created_nota = _format_nota(
+        cursor,
+        cursor.execute("SELECT * FROM notas WHERE id = ?", (nota_id,)).fetchone(),
+        users_map=users_map,
+        include_activities=True,
+    )
+    conn.close()
+
+    return jsonify({
+        "success": True,
+        "accion_aplicada": accion_aplicada,
+        "nota": created_nota,
+        "actividad_id": act_id,
+        "bitacora_id": act['bitacora_id'],
         "bitacora_actividades": enriched_acts,
         "tiempo_total_min": b_info['tiempo_total_min'] if b_info else 0,
     }), 201

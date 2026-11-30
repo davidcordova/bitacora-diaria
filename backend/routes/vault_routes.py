@@ -1,5 +1,6 @@
 import io
 import csv
+import json
 import secrets
 import string
 import sqlite3
@@ -44,9 +45,9 @@ def _enforce_vault_rbac():
         return None
     path = request.path
     method = request.method
-    if path.startswith('/api/it-vault/platform-users'):
-        return _require_vault_manager()
-    if path.startswith('/api/it-vault/credentials/') and path.endswith('/permissions'):
+    # Directorio de cuentas: abierto en lectura/creación/edición/reseteo para Soporte y TI;
+    # solo la eliminación definitiva queda restringida a administradores y líderes.
+    if method == 'DELETE' and path.startswith('/api/it-vault/platform-users'):
         return _require_vault_manager()
     if method in ('POST', 'PUT', 'PATCH', 'DELETE') and path.startswith((
         '/api/it-vault/empresas',
@@ -56,6 +57,98 @@ def _enforce_vault_rbac():
     )):
         return _require_vault_manager()
     return None
+
+
+def _get_acting_user(cursor, fallback_user_id=None):
+    u = getattr(g, 'current_user', None)
+    if u and u.get('id'):
+        return u
+    if fallback_user_id:
+        row = cursor.execute(
+            "SELECT id, username, full_name, role, team_id FROM users WHERE id = ?",
+            (int(fallback_user_id),),
+        ).fetchone()
+        if row:
+            return dict(row)
+    return None
+
+
+def _normalize_shared_with(raw, owner_id=None):
+    items = []
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                items = parsed
+        except Exception:
+            items = []
+    seen = set()
+    cleaned = []
+    for x in items:
+        if x is not None and str(x).isdigit():
+            uid = int(x)
+            if (owner_id is None or uid != int(owner_id)) and uid not in seen:
+                seen.add(uid)
+                cleaned.append(uid)
+    return cleaned
+
+
+def _format_quick_link(row, users_map, unlocked, acting_uid=None, is_admin=False):
+    item = dict(row)
+    owner_id = int(item['user_id'])
+    sw = _normalize_shared_with(item.get('shared_with'), owner_id)
+    item['shared_with'] = sw
+    item['shared_with_names'] = [users_map[uid] for uid in sw if uid in users_map]
+    vis = item.get('visibilidad') or 'personal'
+    if acting_uid is not None:
+        item['can_manage'] = (owner_id == int(acting_uid)) or (is_admin and vis in ('equipo', 'global'))
+    else:
+        item['can_manage'] = False
+    _mask_vault_secrets(item, ('password',), unlocked)
+    return item
+
+
+def _log_platform_user_audit(cursor, platform_user_id, user_id, action, ip_or_agent=None):
+    if not platform_user_id or not user_id:
+        return
+    try:
+        cursor.execute(
+            '''
+            INSERT INTO it_platform_user_audit (platform_user_id, user_id, action, ip_or_agent)
+            VALUES (?, ?, ?, ?)
+            ''',
+            (int(platform_user_id), int(user_id), str(action or 'update')[:50], ip_or_agent),
+        )
+    except sqlite3.Error as exc:
+        logger.warning("[Vault Audit] No se pudo registrar auditoría de cuenta #%s: %s", platform_user_id, exc)
+
+
+def _resolve_default_empresa_id(cursor, raw_empresa_id=None):
+    """Devuelve `raw_empresa_id` si existe en `it_empresas`, la primera disponible o crea 'General'."""
+    if raw_empresa_id is not None and str(raw_empresa_id).isdigit() and int(raw_empresa_id) > 0:
+        row = cursor.execute("SELECT id FROM it_empresas WHERE id = ?", (int(raw_empresa_id),)).fetchone()
+        if row:
+            return int(row['id'])
+    first = cursor.execute("SELECT id FROM it_empresas ORDER BY id ASC LIMIT 1").fetchone()
+    if first:
+        return int(first['id'])
+    cursor.execute("INSERT INTO it_empresas (nombre, color) VALUES ('General', '#0284C7')")
+    return int(cursor.lastrowid)
+
+
+def _normalize_quick_url(raw_url):
+    """Normaliza una URL opcional anteponiendo https:// si parece dominio o IP sin esquema."""
+    val = (raw_url or '').strip()
+    if not val:
+        return ''
+    lower = val.lower()
+    if lower.startswith(('http://', 'https://', 'mailto:', 'ftp://', 'ssh://', '/')):
+        return val
+    if '.' in val or val.startswith('localhost'):
+        return f"https://{val}"
+    return val
 
 
 # =========================================================================
@@ -71,18 +164,26 @@ def api_quick_links():
     cursor = conn.cursor()
 
     if request.method == 'GET':
-        user_id = request.args.get('user_id', type=int)
+        acting_u = _get_acting_user(cursor, request.args.get('user_id', type=int))
+        user_id = int(acting_u['id']) if acting_u else request.args.get('user_id', type=int)
         categoria = request.args.get('categoria', '').strip()
         search = request.args.get('search', '').strip().lower()
 
-        user_team_id = None
-        user_role = 'analista'
-        if user_id:
-            cursor.execute("SELECT team_id, role FROM users WHERE id = ?", (user_id,))
-            u_row = cursor.fetchone()
-            if u_row:
-                user_team_id = u_row['team_id']
-                user_role = u_row['role'] or 'analista'
+        user_team_id = acting_u.get('team_id') if acting_u else None
+        user_role = (acting_u.get('role') or 'analista') if acting_u else 'analista'
+        is_admin = user_role == 'admin'
+
+        leader_teams = set()
+        if user_id and user_role == 'lider':
+            leader_teams = {
+                int(r['id'])
+                for r in cursor.execute(
+                    "SELECT id FROM teams WHERE lider_id = ? OR id = ?",
+                    (user_id, user_team_id),
+                ).fetchall()
+            }
+        elif user_team_id:
+            leader_teams = {int(user_team_id)}
 
         query = '''
             SELECT q.*, u.full_name as author_name, t.nombre as team_name
@@ -92,35 +193,6 @@ def api_quick_links():
             WHERE 1=1
         '''
         params = []
-
-        if user_role == 'admin':
-            # Admin ve accesos globales y de equipos, pero nunca los enlaces personales de otros usuarios
-            if user_id:
-                query += " AND (q.visibilidad IN ('global', 'equipo') OR (q.visibilidad = 'personal' AND q.user_id = ?))"
-                params.append(user_id)
-            else:
-                query += " AND q.visibilidad IN ('global', 'equipo')"
-        elif user_role == 'lider':
-            leader_teams = [r['id'] for r in cursor.execute("SELECT id FROM teams WHERE lider_id = ? OR id = ?", (user_id, user_team_id)).fetchall()]
-            if leader_teams:
-                placeholders = ','.join(['?'] * len(leader_teams))
-                query += f" AND (q.visibilidad = 'global' OR (q.visibilidad = 'equipo' AND q.team_id IN ({placeholders})) OR (q.visibilidad = 'personal' AND q.user_id = ?))"
-                params.extend(leader_teams + [user_id])
-            elif user_id:
-                query += " AND (q.visibilidad = 'global' OR (q.visibilidad = 'personal' AND q.user_id = ?))"
-                params.append(user_id)
-            else:
-                query += " AND q.visibilidad = 'global'"
-        else:
-            if user_id:
-                if user_team_id:
-                    query += " AND (q.visibilidad = 'global' OR (q.visibilidad = 'equipo' AND q.team_id = ?) OR (q.visibilidad = 'personal' AND q.user_id = ?))"
-                    params.extend([user_team_id, user_id])
-                else:
-                    query += " AND (q.visibilidad = 'global' OR (q.visibilidad = 'personal' AND q.user_id = ?))"
-                    params.append(user_id)
-            else:
-                query += " AND q.visibilidad = 'global'"
 
         if categoria and categoria != 'todas':
             query += " AND q.categoria = ?"
@@ -134,24 +206,52 @@ def api_quick_links():
         query += " ORDER BY q.updated_at DESC, q.titulo ASC"
         cursor.execute(query, params)
         raw_links = cursor.fetchall()
+        users_map = {
+            int(u['id']): u['full_name']
+            for u in cursor.execute("SELECT id, full_name FROM users").fetchall()
+        }
         links = []
         unlocked = vault_unlocked()
         for row in raw_links:
-            item = dict(row)
-            _mask_vault_secrets(item, ('password',), unlocked)
-            links.append(item)
+            vis = row['visibilidad'] or 'personal'
+            owner_id = int(row['user_id'])
+            sw = _normalize_shared_with(row['shared_with'] if 'shared_with' in row.keys() else '[]', owner_id)
+
+            visible = False
+            if vis == 'personal':
+                # Privacidad estricta: nadie (ni admin ni líder) ve los accesos personales de otro
+                visible = bool(user_id and owner_id == user_id)
+            elif vis == 'compartida':
+                # Privado entre el dueño y los usuarios explícitamente elegidos
+                visible = bool(user_id and (owner_id == user_id or user_id in sw))
+            elif vis == 'equipo':
+                if is_admin or (user_id and owner_id == user_id):
+                    visible = True
+                elif row['team_id'] and int(row['team_id']) in leader_teams:
+                    visible = True
+            elif vis == 'global':
+                visible = True
+
+            if not visible:
+                continue
+
+            links.append(_format_quick_link(row, users_map, unlocked, acting_uid=user_id, is_admin=is_admin))
+
         conn.close()
         return jsonify(links), 200
 
     if request.method == 'POST':
         data = request.get_json(silent=True) or {}
-        user_id = data.get('user_id')
+        acting_u = _get_acting_user(cursor, data.get('user_id'))
+        user_id = int(acting_u['id']) if acting_u else data.get('user_id')
+        user_role = (acting_u.get('role') or 'analista') if acting_u else 'analista'
+        is_admin = user_role == 'admin'
         titulo = (data.get('titulo') or '').strip()
-        url = (data.get('url') or '').strip()
+        url = _normalize_quick_url(data.get('url'))
 
-        if not user_id or not titulo or not url:
+        if not user_id or not titulo:
             conn.close()
-            return jsonify({"error": "user_id, titulo y url son obligatorios"}), 400
+            return jsonify({"error": "El título del acceso directo es obligatorio"}), 400
 
         cursor.execute("SELECT team_id FROM users WHERE id = ?", (user_id,))
         u_row = cursor.fetchone()
@@ -164,31 +264,39 @@ def api_quick_links():
         usuario = (data.get('usuario') or '').strip()
         raw_password = (data.get('password') or '').strip()
         password = encrypt_vault_secret(raw_password) if raw_password else ''
-        visibilidad = data.get('visibilidad', 'personal')
-        if visibilidad not in ('personal', 'equipo', 'global'):
+        visibilidad = (data.get('visibilidad') or 'personal').strip().lower()
+        if visibilidad not in ('personal', 'compartida', 'equipo', 'global'):
             visibilidad = 'personal'
+        if visibilidad == 'global' and user_role not in ('admin', 'lider'):
+            visibilidad = 'personal'
+
+        shared_with = _normalize_shared_with(data.get('shared_with'), user_id) if visibilidad == 'compartida' else []
 
         now_peru = get_peru_now_str()
         cursor.execute('''
             INSERT INTO quick_links (
                 user_id, titulo, url, categoria, descripcion, icono, color,
-                usuario, password, visibilidad, team_id, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                usuario, password, visibilidad, shared_with, team_id, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (user_id, titulo, url, categoria, descripcion, icono, color,
-              usuario, password, visibilidad, team_id, now_peru, now_peru))
+              usuario, password, visibilidad, json.dumps(shared_with), team_id, now_peru, now_peru))
         new_id = cursor.lastrowid
         conn.commit()
 
-        cursor.execute('''
+        created_row = cursor.execute('''
             SELECT q.*, u.full_name as author_name, t.nombre as team_name
             FROM quick_links q
             LEFT JOIN users u ON q.user_id = u.id
             LEFT JOIN teams t ON q.team_id = t.id
             WHERE q.id = ?
-        ''', (new_id,))
-        created_item = dict(cursor.fetchone())
-        if created_item.get('password'):
-            created_item['password'] = decrypt_vault_secret(created_item['password'])
+        ''', (new_id,)).fetchone()
+        users_map = {
+            int(u['id']): u['full_name']
+            for u in cursor.execute("SELECT id, full_name FROM users").fetchall()
+        }
+        created_item = _format_quick_link(
+            created_row, users_map, unlocked=True, acting_uid=user_id, is_admin=is_admin
+        )
         conn.close()
         return jsonify(created_item), 201
 
@@ -206,13 +314,18 @@ def api_quick_link_detail(link_id):
         conn.close()
         return jsonify({"error": "Acceso directo no encontrado"}), 404
 
-    if request.method == 'DELETE':
-        user_id = request.args.get('user_id', type=int)
-        cursor.execute("SELECT role FROM users WHERE id = ?", (user_id,))
-        u = cursor.fetchone()
-        is_admin = u and u['role'] == 'admin'
+    vis_actual = link['visibilidad'] or 'personal'
+    owner_id = int(link['user_id'])
 
-        if not is_admin and link['user_id'] != user_id:
+    if request.method == 'DELETE':
+        acting_u = _get_acting_user(cursor, request.args.get('user_id', type=int))
+        user_id = int(acting_u['id']) if acting_u else request.args.get('user_id', type=int)
+        is_admin = bool(acting_u and acting_u.get('role') == 'admin')
+
+        # Los enlaces personales o compartidos entre usuarios solo los elimina su dueño.
+        # Los de equipo o globales también puede administrarlos un admin.
+        can_delete = (user_id == owner_id) or (is_admin and vis_actual in ('equipo', 'global'))
+        if not can_delete:
             conn.close()
             return jsonify({"error": "No tienes permiso para eliminar este enlace"}), 403
 
@@ -223,17 +336,19 @@ def api_quick_link_detail(link_id):
 
     if request.method == 'PUT':
         data = request.get_json(silent=True) or {}
-        user_id = data.get('user_id')
-        cursor.execute("SELECT role FROM users WHERE id = ?", (user_id,))
-        u = cursor.fetchone()
-        is_admin = u and u['role'] == 'admin'
+        acting_u = _get_acting_user(cursor, data.get('user_id'))
+        user_id = int(acting_u['id']) if acting_u else data.get('user_id')
+        user_role = (acting_u.get('role') or 'analista') if acting_u else 'analista'
+        is_admin = user_role == 'admin'
 
-        if not is_admin and link['user_id'] != user_id:
+        # Los invitados de un enlace 'compartida' son estrictamente solo lectura.
+        can_edit = (user_id == owner_id) or (is_admin and vis_actual in ('equipo', 'global'))
+        if not can_edit:
             conn.close()
             return jsonify({"error": "No tienes permiso para modificar este enlace"}), 403
 
         titulo = (data.get('titulo') or link['titulo']).strip()
-        url = (data.get('url') or link['url']).strip()
+        url = _normalize_quick_url(data['url']) if 'url' in data else (link['url'] or '')
         categoria = (data.get('categoria') or link['categoria']).strip()
         descripcion = (data.get('descripcion') if 'descripcion' in data else link['descripcion']) or ''
         icono = data.get('icono') or link['icono']
@@ -249,27 +364,46 @@ def api_quick_link_detail(link_id):
                 password = link['password']
         else:
             password = link['password']
-        visibilidad = data.get('visibilidad') or link['visibilidad']
+
+        visibilidad = (data.get('visibilidad') or vis_actual).strip().lower()
+        if visibilidad not in ('personal', 'compartida', 'equipo', 'global'):
+            visibilidad = vis_actual
+        if visibilidad == 'global' and user_role not in ('admin', 'lider') and vis_actual != 'global':
+            visibilidad = vis_actual
+
+        if visibilidad == 'compartida':
+            sw_source = data.get('shared_with') if 'shared_with' in data else (
+                link['shared_with'] if 'shared_with' in link.keys() else '[]'
+            )
+            shared_with = _normalize_shared_with(sw_source, owner_id)
+        else:
+            shared_with = []
 
         now_peru = get_peru_now_str()
         cursor.execute('''
             UPDATE quick_links SET
                 titulo = ?, url = ?, categoria = ?, descripcion = ?,
                 icono = ?, color = ?, usuario = ?, password = ?,
-                visibilidad = ?, updated_at = ?
+                visibilidad = ?, shared_with = ?, updated_at = ?
             WHERE id = ?
-        ''', (titulo, url, categoria, descripcion, icono, color, usuario, password, visibilidad, now_peru, link_id))
+        ''', (titulo, url, categoria, descripcion, icono, color, usuario, password,
+              visibilidad, json.dumps(shared_with), now_peru, link_id))
         conn.commit()
 
-        cursor.execute('''
+        updated_row = cursor.execute('''
             SELECT q.*, u.full_name as author_name, t.nombre as team_name
             FROM quick_links q
             LEFT JOIN users u ON q.user_id = u.id
             LEFT JOIN teams t ON q.team_id = t.id
             WHERE q.id = ?
-        ''', (link_id,))
-        updated_item = dict(cursor.fetchone())
-        _mask_vault_secrets(updated_item, ('password',), vault_unlocked())
+        ''', (link_id,)).fetchone()
+        users_map = {
+            int(u['id']): u['full_name']
+            for u in cursor.execute("SELECT id, full_name FROM users").fetchall()
+        }
+        updated_item = _format_quick_link(
+            updated_row, users_map, unlocked=vault_unlocked(), acting_uid=user_id, is_admin=is_admin
+        )
         conn.close()
         return jsonify(updated_item), 200
 
@@ -351,20 +485,14 @@ def api_it_credentials():
     cursor = conn.cursor()
 
     if request.method == 'GET':
-        user_id = request.args.get('user_id', type=int)
+        acting_u = _get_acting_user(cursor, request.args.get('user_id', type=int))
+        user_id = int(acting_u['id']) if acting_u else request.args.get('user_id', type=int)
         empresa_id = request.args.get('empresa_id', type=int)
         marca_id = request.args.get('marca_id', type=int)
         tipo_servicio = request.args.get('tipo_servicio', '').strip()
         search = request.args.get('search', '').strip().lower()
 
-        user_role = 'analista'
-        if user_id:
-            cursor.execute("SELECT role FROM users WHERE id = ?", (user_id,))
-            ur = cursor.fetchone()
-            if ur:
-                user_role = ur['role'] or 'analista'
-
-        is_admin_or_leader = user_role in ('admin', 'lider')
+        is_admin = bool(acting_u and acting_u.get('role') == 'admin')
 
         query = '''
             SELECT c.*, 
@@ -382,7 +510,8 @@ def api_it_credentials():
         '''
         params = [user_id or 0]
 
-        if not is_admin_or_leader:
+        if not is_admin:
+            # Bóveda Maestra restringida: solo admin, creador y usuarios con permiso explícito
             query += " AND (c.created_by = ? OR p.can_view = 1)"
             params.append(user_id or 0)
 
@@ -412,12 +541,15 @@ def api_it_credentials():
         for r in rows:
             item = dict(r)
             _mask_vault_secrets(item, ('password_secret',), unlocked)
-            if is_admin_or_leader or item['created_by'] == user_id:
+            is_owner = bool(user_id and item['created_by'] == user_id)
+            if is_admin or is_owner:
                 item['can_view'] = True
                 item['can_edit'] = True
+                item['can_manage_permissions'] = True
             else:
                 item['can_view'] = bool(item.get('user_can_view'))
                 item['can_edit'] = bool(item.get('user_can_edit'))
+                item['can_manage_permissions'] = False
             results.append(item)
 
         conn.close()
@@ -425,9 +557,10 @@ def api_it_credentials():
 
     if request.method == 'POST':
         data = request.get_json(silent=True) or {}
-        user_id = data.get('created_by') or data.get('user_id')
-        empresa_id = data.get('empresa_id')
-        marca_id = data.get('marca_id')
+        acting_u = _get_acting_user(cursor, data.get('created_by') or data.get('user_id'))
+        user_id = int(acting_u['id']) if acting_u else (data.get('created_by') or data.get('user_id'))
+        empresa_id = _resolve_default_empresa_id(cursor, data.get('empresa_id'))
+        marca_id = data.get('marca_id') or None
         plataforma = (data.get('plataforma') or '').strip()
         tipo_servicio = (data.get('tipo_servicio') or 'General').strip()
         url_acceso = (data.get('url_acceso') or '').strip()
@@ -438,9 +571,11 @@ def api_it_credentials():
         tipo_cuenta = data.get('tipo_cuenta', 'operativa')
         permissions = data.get('permissions', [])
 
-        if not user_id or not empresa_id or not plataforma or not usuario_login or not raw_secret:
+        if not user_id or not plataforma or not (usuario_login or raw_secret or url_acceso):
             conn.close()
-            return jsonify({"error": "empresa_id, plataforma, usuario_login y password_secret son requeridos"}), 400
+            return jsonify({
+                "error": "Indica la plataforma y al menos un dato de acceso (usuario, contraseña/token o URL)"
+            }), 400
 
         now_peru = get_peru_now_str()
         cursor.execute('''
@@ -492,10 +627,9 @@ def api_it_credential_detail(cred_id):
         return jsonify({"error": "Credencial no encontrada"}), 404
 
     if request.method == 'DELETE':
-        user_id = request.args.get('user_id', type=int)
-        cursor.execute("SELECT role FROM users WHERE id = ?", (user_id,))
-        u = cursor.fetchone()
-        is_admin = u and u['role'] in ('admin', 'lider')
+        acting_u = _get_acting_user(cursor, request.args.get('user_id', type=int))
+        user_id = int(acting_u['id']) if acting_u else request.args.get('user_id', type=int)
+        is_admin = bool(acting_u and acting_u.get('role') == 'admin')
 
         if not is_admin and cred['created_by'] != user_id:
             conn.close()
@@ -512,14 +646,13 @@ def api_it_credential_detail(cred_id):
 
     if request.method == 'PUT':
         data = request.get_json(silent=True) or {}
-        user_id = data.get('updated_by') or data.get('user_id')
-        cursor.execute("SELECT role FROM users WHERE id = ?", (user_id,))
-        u = cursor.fetchone()
-        is_admin = u and u['role'] in ('admin', 'lider')
+        acting_u = _get_acting_user(cursor, data.get('updated_by') or data.get('user_id'))
+        user_id = int(acting_u['id']) if acting_u else (data.get('updated_by') or data.get('user_id'))
+        is_admin = bool(acting_u and acting_u.get('role') == 'admin')
 
         cursor.execute("SELECT can_edit FROM it_credential_permissions WHERE credential_id = ? AND user_id = ?", (cred_id, user_id))
         perm = cursor.fetchone()
-        can_edit = (perm and perm['can_edit'] == 1) or is_admin or (cred['created_by'] == user_id)
+        can_edit = is_admin or (cred['created_by'] == user_id) or (perm and perm['can_edit'] == 1)
 
         if not can_edit:
             conn.close()
@@ -530,7 +663,8 @@ def api_it_credential_detail(cred_id):
         plataforma = (data.get('plataforma') or cred['plataforma']).strip()
         tipo_servicio = (data.get('tipo_servicio') or cred['tipo_servicio']).strip()
         url_acceso = data.get('url_acceso') if 'url_acceso' in data else cred['url_acceso']
-        usuario_login = (data.get('usuario_login') or cred['usuario_login']).strip()
+        usuario_login = (data['usuario_login'] if 'usuario_login' in data else cred['usuario_login']) or ''
+        usuario_login = usuario_login.strip()
         if 'password_secret' in data:
             raw_secret = (data.get('password_secret') or '').strip()
             if raw_secret:
@@ -594,7 +728,19 @@ def api_it_credential_permissions(cred_id):
     conn = get_db()
     cursor = conn.cursor()
 
+    cred = cursor.execute("SELECT id, created_by FROM it_credentials WHERE id = ? AND is_active = 1", (cred_id,)).fetchone()
+    if not cred:
+        conn.close()
+        return jsonify({"error": "Credencial no encontrada"}), 404
+
     if request.method == 'GET':
+        acting_u = _get_acting_user(cursor, request.args.get('user_id', type=int))
+        acting_uid = int(acting_u['id']) if acting_u else None
+        is_admin = bool(acting_u and acting_u.get('role') == 'admin')
+        if not is_admin and cred['created_by'] != acting_uid:
+            conn.close()
+            return jsonify({"error": "Solo el administrador o el creador pueden ver los permisos de esta credencial"}), 403
+
         cursor.execute('''
             SELECT u.id as user_id, u.full_name, u.username, u.role,
                    COALESCE(p.can_view, 0) as can_view,
@@ -610,14 +756,14 @@ def api_it_credential_permissions(cred_id):
 
     if request.method == 'PUT':
         data = request.get_json(silent=True) or {}
-        assigned_by = data.get('assigned_by')
+        acting_u = _get_acting_user(cursor, data.get('assigned_by'))
+        assigned_by = int(acting_u['id']) if acting_u else data.get('assigned_by')
         permissions_list = data.get('permissions', [])
 
-        cursor.execute("SELECT role FROM users WHERE id = ?", (assigned_by,))
-        u = cursor.fetchone()
-        if not u or u['role'] not in ('admin', 'lider'):
+        is_admin = bool(acting_u and acting_u.get('role') == 'admin')
+        if not is_admin and cred['created_by'] != assigned_by:
             conn.close()
-            return jsonify({"error": "Solo administradores o líderes pueden configurar permisos"}), 403
+            return jsonify({"error": "Solo el administrador o el creador pueden configurar permisos de esta credencial"}), 403
 
         for perm in permissions_list:
             target_user_id = perm.get('user_id')
@@ -704,7 +850,8 @@ def api_it_platform_users():
 
     if request.method == 'POST':
         data = request.get_json(silent=True) or {}
-        empresa_id = data.get('empresa_id')
+        acting_u = _get_acting_user(cursor, data.get('created_by'))
+        empresa_id = _resolve_default_empresa_id(cursor, data.get('empresa_id'))
         marca_id = data.get('marca_id') or None
         plataforma = (data.get('plataforma') or '').strip()
         colaborador_nombre = (data.get('colaborador_nombre') or '').strip()
@@ -716,11 +863,11 @@ def api_it_platform_users():
         password_actual = encrypt_vault_secret(raw_password) if raw_password else ''
         estado = data.get('estado') or 'activo'
         notas = (data.get('notas') or '').strip()
-        created_by = data.get('created_by') or 1
+        created_by = int(acting_u['id']) if acting_u else (data.get('created_by') or 1)
 
-        if not empresa_id or not plataforma or not colaborador_nombre or not usuario_login or not raw_password:
+        if not plataforma or not (colaborador_nombre or usuario_login):
             conn.close()
-            return jsonify({"error": "Empresa, Plataforma, Colaborador, Usuario y Contraseña son obligatorios"}), 400
+            return jsonify({"error": "Indica la plataforma y al menos el colaborador o el usuario"}), 400
 
         now_peru = get_peru_now_str()
         cursor.execute('''
@@ -733,6 +880,7 @@ def api_it_platform_users():
               colaborador_email, colaborador_telefono, usuario_login, password_actual,
               estado, now_peru, notas, created_by, now_peru, now_peru))
         new_id = cursor.lastrowid
+        _log_platform_user_audit(cursor, new_id, created_by, 'create', request.remote_addr)
         conn.commit()
 
         cursor.execute('''
@@ -763,6 +911,9 @@ def api_it_platform_user_detail(user_id):
         return jsonify({"error": "Cuenta de usuario no encontrada"}), 404
 
     if request.method == 'DELETE':
+        acting_u = _get_acting_user(cursor)
+        actor_uid = int(acting_u['id']) if acting_u else None
+        logger.info("[Vault Audit] Usuario %s eliminó cuenta de plataforma #%s (%s)", actor_uid, user_id, existing['usuario_login'])
         cursor.execute("DELETE FROM it_platform_users WHERE id = ?", (user_id,))
         conn.commit()
         conn.close()
@@ -770,25 +921,28 @@ def api_it_platform_user_detail(user_id):
 
     if request.method == 'PUT':
         data = request.get_json(silent=True) or {}
+        acting_u = _get_acting_user(cursor, data.get('updated_by'))
         empresa_id = data.get('empresa_id') or existing['empresa_id']
         marca_id = data.get('marca_id') if 'marca_id' in data else existing['marca_id']
         plataforma = (data.get('plataforma') or existing['plataforma']).strip()
-        colaborador_nombre = (data.get('colaborador_nombre') or existing['colaborador_nombre']).strip()
+        colaborador_nombre = ((data['colaborador_nombre'] if 'colaborador_nombre' in data else existing['colaborador_nombre']) or '').strip()
         colaborador_cargo = (data.get('colaborador_cargo') if 'colaborador_cargo' in data else existing['colaborador_cargo']) or ''
         colaborador_email = (data.get('colaborador_email') if 'colaborador_email' in data else existing['colaborador_email']) or ''
         colaborador_telefono = (data.get('colaborador_telefono') if 'colaborador_telefono' in data else existing['colaborador_telefono']) or ''
-        usuario_login = (data.get('usuario_login') or existing['usuario_login']).strip()
+        usuario_login = ((data['usuario_login'] if 'usuario_login' in data else existing['usuario_login']) or '').strip()
         if 'password_actual' in data:
             raw_password = (data.get('password_actual') or '').strip()
             if raw_password:
                 password_actual = encrypt_vault_secret(raw_password)
+            elif data.get('clear_password'):
+                password_actual = ''
             else:
                 password_actual = existing['password_actual']
         else:
             password_actual = existing['password_actual']
         estado = data.get('estado') or existing['estado']
         notas = (data.get('notas') if 'notas' in data else existing['notas']) or ''
-        updated_by = data.get('updated_by')
+        updated_by = int(acting_u['id']) if acting_u else data.get('updated_by')
 
         now_peru = get_peru_now_str()
         cursor.execute('''
@@ -801,6 +955,7 @@ def api_it_platform_user_detail(user_id):
         ''', (empresa_id, marca_id, plataforma, colaborador_nombre, colaborador_cargo,
               colaborador_email, colaborador_telefono, usuario_login, password_actual,
               estado, notas, updated_by, now_peru, user_id))
+        _log_platform_user_audit(cursor, user_id, updated_by, 'update', request.remote_addr)
         conn.commit()
 
         cursor.execute('''
@@ -830,8 +985,9 @@ def api_it_platform_user_reset_password(user_id):
         return jsonify({"error": "Cuenta de usuario no encontrada"}), 404
 
     data = request.get_json(silent=True) or {}
+    acting_u = _get_acting_user(cursor, data.get('reset_by'))
     new_password = (data.get('new_password') or '').strip()
-    reset_by = data.get('reset_by')
+    reset_by = int(acting_u['id']) if acting_u else data.get('reset_by')
 
     if not new_password:
         alphabet = string.ascii_letters + string.digits + "!@#$%&*"
@@ -848,6 +1004,7 @@ def api_it_platform_user_reset_password(user_id):
             updated_at = ?
         WHERE id = ?
     ''', (encrypted_new, now_peru, reset_by, now_peru, user_id))
+    _log_platform_user_audit(cursor, user_id, reset_by, 'reset_password', request.remote_addr)
     conn.commit()
 
     colab = row['colaborador_nombre']
@@ -870,6 +1027,32 @@ def api_it_platform_user_reset_password(user_id):
         "ultimo_reseteo": now_peru,
         "share_message": share_message
     }), 200
+
+
+@vault_bp.route('/api/it-vault/platform-users/<int:platform_user_id>/audit', methods=['POST', 'OPTIONS'])
+def api_it_platform_user_audit(platform_user_id):
+    if request.method == 'OPTIONS':
+        return jsonify({}), 200
+
+    conn = get_db()
+    cursor = conn.cursor()
+    data = request.get_json(silent=True) or {}
+    acting_u = _get_acting_user(cursor, data.get('user_id'))
+    user_id = int(acting_u['id']) if acting_u else data.get('user_id')
+    action = data.get('action') or 'view_password'
+    if not user_id:
+        conn.close()
+        return jsonify({"error": "user_id es requerido"}), 400
+
+    exists = cursor.execute("SELECT id FROM it_platform_users WHERE id = ?", (platform_user_id,)).fetchone()
+    if not exists:
+        conn.close()
+        return jsonify({"error": "Cuenta de usuario no encontrada"}), 404
+
+    _log_platform_user_audit(cursor, platform_user_id, user_id, action, request.remote_addr)
+    conn.commit()
+    conn.close()
+    return jsonify({"success": True}), 201
 
 
 # =========================================================================
@@ -1581,6 +1764,7 @@ def api_it_platform_users_import():
                     ''', (marca_id, colab_name, cargo, email, telefono,
                           raw_password, raw_password, encrypted_pass,
                           estado, notas, created_by, now_peru, existing_id))
+                    _log_platform_user_audit(cursor, existing_id, created_by, 'import_update', request.remote_addr)
                     updated_count += 1
                 else:
                     skipped_count += 1
@@ -1594,6 +1778,7 @@ def api_it_platform_users_import():
                 ''', (empresa_id, marca_id, plat_name, colab_name, cargo,
                       email, telefono, usr_login, encrypted_pass,
                       estado, now_peru, notas, created_by, now_peru, now_peru))
+                _log_platform_user_audit(cursor, cursor.lastrowid, created_by, 'import_create', request.remote_addr)
                 created_count += 1
 
         except Exception as ex:

@@ -65,11 +65,13 @@ import { VaultQuickLinksSection } from './vault/VaultQuickLinksSection';
 
 interface VaultViewProps {
   currentUser?: UserType | null;
+  users?: UserType[];
   onShowToast?: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
 
-export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }) => {
+export const VaultView: React.FC<VaultViewProps> = ({ currentUser, users = [], onShowToast }) => {
   const [activeTab, setActiveTab] = useState<'users' | 'vault' | 'links'>('users');
+  const [availableUsers, setAvailableUsers] = useState<UserType[]>(users);
 
   // ================= CATÁLOGOS MAESTROS =================
   const [empresas, setEmpresas] = useState<ItEmpresa[]>([]);
@@ -100,6 +102,7 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
   const [isExportingAccounts, setIsExportingAccounts] = useState<boolean>(false);
 
   // Formulario de Usuario en Plataforma
+  const [showUserAdvancedFields, setShowUserAdvancedFields] = useState<boolean>(false);
   const [selectedCorporateEntity, setSelectedCorporateEntity] = useState<CorporateEntity>('marketing_alterno');
   const [userFormData, setUserFormData] = useState({
     empresa_id: 0,
@@ -139,7 +142,7 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
   const [loadingLinks, setLoadingLinks] = useState<boolean>(true);
   const [linkSearch, setLinkSearch] = useState<string>('');
   const [linkCategoria, setLinkCategoria] = useState<string>('Todas');
-  const [linkFilterScope, setLinkFilterScope] = useState<'todos' | 'mis' | 'equipo' | 'global'>('todos');
+  const [linkFilterScope, setLinkFilterScope] = useState<'todos' | 'mis' | 'compartida' | 'equipo' | 'global'>('todos');
   const [isLinkModalOpen, setIsLinkModalOpen] = useState<boolean>(false);
   const [revealedLinkPwIds, setRevealedLinkPwIds] = useState<Record<number, boolean>>({});
 
@@ -194,8 +197,17 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
     else if (isLinkModalOpen) setIsLinkModalOpen(false);
   });
 
+  const isAdmin = currentUser?.role === 'admin';
   const isAdminOrLeader =
     currentUser?.role === 'admin' || currentUser?.role === 'lider' || Boolean(currentUser?.is_leader);
+
+  useEffect(() => {
+    if (users.length > 0) {
+      setAvailableUsers(users);
+    } else if (availableUsers.length === 0) {
+      api.getUsers().then(setAvailableUsers).catch(() => {});
+    }
+  }, [users]);
 
   const latestDataRef = useRef<{ users: ItPlatformUser[]; creds: ItCredential[]; links: QuickLink[] }>({
     users: [],
@@ -533,7 +545,11 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
       }
 
       if (credId && isPassword && currentUser?.id) {
-        api.auditItCredential(credId, currentUser.id, 'copy_password');
+        if (activeTab === 'users') {
+          api.logPlatformUserAudit(credId, 'copy_password').catch(() => {});
+        } else if (activeTab === 'vault') {
+          api.auditItCredential(credId, currentUser.id, 'copy_password');
+        }
       }
     } else {
       onShowToast?.(`Error al copiar ${label} al portapapeles`, 'error');
@@ -545,6 +561,7 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
     if (!isRev) {
       if (!requireVaultUnlock(() => handleToggleRevealUserPw(id))) return;
       registerRevealAuditAndRateLimit();
+      api.logPlatformUserAudit(id, 'view_password').catch(() => {});
     }
     setRevealedUserPwIds((prev) => ({ ...prev, [id]: !isRev }));
     if (!isRev) {
@@ -592,29 +609,32 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
 
   // ================= USUARIOS DE PLATAFORMA =================
   const handleOpenUserModal = (user?: ItPlatformUser, overridePassword?: string) => {
-    if (empresas.length === 0) {
-      onShowToast?.('Primero debes crear al menos una empresa', 'info');
-      openCatalogModalAt('empresas');
-      return;
-    }
-
     if (user) {
       setEditingPlatformUser(user);
       const userEmp = empresas.find((e) => e.id === user.empresa_id);
       setSelectedCorporateEntity(detectCorporateEntity(userEmp?.nombre));
       setUserFormData({
-        empresa_id: user.empresa_id,
+        empresa_id: user.empresa_id || 0,
         marca_id: user.marca_id || 0,
         plataforma: user.plataforma,
-        colaborador_nombre: user.colaborador_nombre,
+        colaborador_nombre: user.colaborador_nombre || '',
         colaborador_cargo: user.colaborador_cargo || '',
         colaborador_email: user.colaborador_email || '',
         colaborador_telefono: user.colaborador_telefono || '',
-        usuario_login: user.usuario_login,
+        usuario_login: user.usuario_login || '',
         password_actual: user.password_actual || '',
         estado: user.estado || 'activo',
         notas: user.notas || '',
       });
+      setShowUserAdvancedFields(
+        Boolean(
+          user.colaborador_cargo ||
+            user.colaborador_telefono ||
+            user.marca_id ||
+            user.notas ||
+            (user.estado && user.estado !== 'activo')
+        )
+      );
     } else {
       setEditingPlatformUser(null);
       const mktEmp = empresas.find((e) => /marketing\s*alterno/i.test(e.nombre));
@@ -630,25 +650,20 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
       const initialEntity = detectCorporateEntity(defaultEmp?.nombre);
       setSelectedCorporateEntity(initialEntity);
 
-      const autoPass =
-        overridePassword ||
-        (isMailPlatform(defaultPlat)
-          ? generateCorporatePassword('')
-          : generateStrongPlatformPassword(14));
-
       setUserFormData({
-        empresa_id: defaultEmp.id,
-        marca_id: defaultEmp.marcas && defaultEmp.marcas.length > 0 ? defaultEmp.marcas[0].id : 0,
+        empresa_id: defaultEmp?.id || 0,
+        marca_id: defaultEmp?.marcas && defaultEmp.marcas.length > 0 ? defaultEmp.marcas[0].id : 0,
         plataforma: defaultPlat,
         colaborador_nombre: '',
-        colaborador_cargo: cargosCatalog.length > 0 ? cargosCatalog[0].nombre : '',
+        colaborador_cargo: '',
         colaborador_email: '',
         colaborador_telefono: '',
         usuario_login: '',
-        password_actual: autoPass,
+        password_actual: overridePassword || '',
         estado: 'activo',
         notas: '',
       });
+      setShowUserAdvancedFields(false);
     }
     setIsUserModalOpen(true);
   };
@@ -657,13 +672,11 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
     const isMail = isMailPlatform(userFormData.plataforma);
     if (isMail && !editingPlatformUser) {
       const generatedEmail = generateCorporateEmail(name, selectedCorporateEntity);
-      const generatedPass = generateCorporatePassword(name);
       setUserFormData((prev) => ({
         ...prev,
         colaborador_nombre: name,
         usuario_login: generatedEmail,
         colaborador_email: generatedEmail,
-        password_actual: generatedPass,
       }));
     } else {
       setUserFormData((prev) => ({
@@ -693,17 +706,11 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
 
     let newLogin = userFormData.usuario_login;
     let newEmail = userFormData.colaborador_email;
-    let newPass = userFormData.password_actual;
 
-    if (isMail && (!wasMail || !newLogin)) {
-      if (userFormData.colaborador_nombre) {
-        const mail = generateCorporateEmail(userFormData.colaborador_nombre, selectedCorporateEntity);
-        newLogin = mail;
-        newEmail = mail;
-        newPass = generateCorporatePassword(userFormData.colaborador_nombre);
-      }
-    } else if (!isMail && wasMail) {
-      newPass = generateStrongPlatformPassword(14);
+    if (isMail && (!wasMail || !newLogin) && userFormData.colaborador_nombre) {
+      const mail = generateCorporateEmail(userFormData.colaborador_nombre, selectedCorporateEntity);
+      newLogin = mail;
+      newEmail = mail;
     }
 
     setUserFormData((prev) => ({
@@ -711,39 +718,38 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
       plataforma: newPlat,
       usuario_login: newLogin,
       colaborador_email: newEmail,
-      password_actual: newPass,
     }));
   };
 
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentUser?.id) return;
-    const passwordMissing = !editingPlatformUser && !(userFormData.password_actual || '').trim();
     if (
-      !userFormData.empresa_id ||
-      !userFormData.colaborador_nombre.trim() ||
-      !userFormData.usuario_login.trim() ||
-      passwordMissing
+      !userFormData.plataforma.trim() ||
+      (!userFormData.colaborador_nombre.trim() && !userFormData.usuario_login.trim())
     ) {
-      onShowToast?.('Empresa, Colaborador, Usuario y Contraseña son obligatorios', 'error');
+      onShowToast?.('Indica la plataforma y al menos el colaborador o el usuario', 'error');
       return;
     }
 
     try {
+      const payload = {
+        ...userFormData,
+        empresa_id: userFormData.empresa_id ? Number(userFormData.empresa_id) : undefined,
+        marca_id: userFormData.marca_id ? Number(userFormData.marca_id) : undefined,
+      };
       if (editingPlatformUser) {
         await api.updateItPlatformUser(editingPlatformUser.id, {
-          ...userFormData,
-          marca_id: userFormData.marca_id ? Number(userFormData.marca_id) : undefined,
+          ...payload,
           updated_by: currentUser.id,
         });
         onShowToast?.('Cuenta de usuario actualizada', 'success');
       } else {
         await api.createItPlatformUser({
-          ...userFormData,
-          marca_id: userFormData.marca_id ? Number(userFormData.marca_id) : undefined,
+          ...payload,
           created_by: currentUser.id,
         });
-        onShowToast?.('Usuario registrado con éxito en la plataforma', 'success');
+        onShowToast?.('Cuenta registrada en el directorio', 'success');
       }
       setIsUserModalOpen(false);
       fetchPlatformUsers();
@@ -1340,7 +1346,7 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                            {u.colaborador_nombre}
+                            {u.colaborador_nombre || u.usuario_login || 'Sin nombre'}
                           </div>
                           <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
                             {u.plataforma} · {u.empresa_nombre}
@@ -1366,42 +1372,54 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-                        <button
-                          type="button"
-                          onClick={() => handleCopyText(u.usuario_login, 'Usuario', u.id, false)}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100/80 dark:bg-white/[0.05] text-slate-700 dark:text-slate-200 cursor-pointer"
-                        >
-                          <span className="truncate max-w-[160px]">{u.usuario_login}</span>
-                          {copiedId === `${u.id}-Usuario` ? (
-                            <Check className="w-3 h-3 text-emerald-500" />
-                          ) : (
-                            <Copy className="w-3 h-3 text-slate-400" />
-                          )}
-                        </button>
-
-                        <div className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100/80 dark:bg-white/[0.05]">
-                          <span className={isPwRev ? 'text-amber-600 dark:text-amber-300' : 'text-slate-400'}>
-                            {isPwRev ? u.password_actual : '••••••'}
-                          </span>
+                        {u.usuario_login ? (
                           <button
                             type="button"
-                            onClick={() => handleToggleRevealUserPw(u.id)}
-                            className="p-1 text-slate-400 hover:text-amber-500 cursor-pointer"
+                            onClick={() => handleCopyText(u.usuario_login, 'Usuario', u.id, false)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100/80 dark:bg-white/[0.05] text-slate-700 dark:text-slate-200 cursor-pointer"
                           >
-                            {isPwRev ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleCopyText(() => getUserPw(u.id), 'Contraseña', u.id, true)}
-                            className="p-1 text-slate-400 hover:text-sky-500 cursor-pointer"
-                          >
-                            {copiedId === `${u.id}-Contraseña` ? (
-                              <Check className="w-3.5 h-3.5 text-emerald-500" />
+                            <span className="truncate max-w-[160px]">{u.usuario_login}</span>
+                            {copiedId === `${u.id}-Usuario` ? (
+                              <Check className="w-3 h-3 text-emerald-500" />
                             ) : (
-                              <Copy className="w-3.5 h-3.5" />
+                              <Copy className="w-3 h-3 text-slate-400" />
                             )}
                           </button>
-                        </div>
+                        ) : (
+                          <span className="px-2 py-1 rounded-lg bg-slate-100/60 dark:bg-white/[0.03] text-slate-400">
+                            Sin usuario
+                          </span>
+                        )}
+
+                        {u.password_actual || u.has_password_actual ? (
+                          <div className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100/80 dark:bg-white/[0.05]">
+                            <span className={isPwRev ? 'text-amber-600 dark:text-amber-300' : 'text-slate-400'}>
+                              {isPwRev ? u.password_actual : '••••••'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleRevealUserPw(u.id)}
+                              className="p-1 text-slate-400 hover:text-amber-500 cursor-pointer"
+                            >
+                              {isPwRev ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyText(() => getUserPw(u.id), 'Contraseña', u.id, true)}
+                              className="p-1 text-slate-400 hover:text-sky-500 cursor-pointer"
+                            >
+                              {copiedId === `${u.id}-Contraseña` ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-500" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="px-2 py-1 rounded-lg bg-slate-100/60 dark:bg-white/[0.03] text-slate-400">
+                            Sin clave
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex items-center justify-end gap-1.5 pt-1">
@@ -1474,7 +1492,7 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
                                 />
                               )}
                               <div className="font-semibold text-slate-900 dark:text-slate-100">
-                                {u.colaborador_nombre}
+                                {u.colaborador_nombre || u.usuario_login || 'Sin nombre'}
                               </div>
                             </div>
                             <div className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -1514,23 +1532,27 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
                           )}
 
                           <td className="py-3 px-4 font-mono text-xs">
-                            <div className="flex items-center gap-1">
-                              <span className="text-slate-700 dark:text-slate-300 font-semibold select-all">
-                                {u.usuario_login}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => handleCopyText(u.usuario_login, 'Usuario', u.id, false)}
-                                title="Copiar usuario"
-                                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 rounded-md text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer inline-flex items-center justify-center"
-                              >
-                                {copiedId === `${u.id}-Usuario` ? (
-                                  <Check className="w-3.5 h-3.5 text-emerald-500" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
-                                )}
-                              </button>
-                            </div>
+                            {u.usuario_login ? (
+                              <div className="flex items-center gap-1">
+                                <span className="text-slate-700 dark:text-slate-300 font-semibold select-all">
+                                  {u.usuario_login}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyText(u.usuario_login, 'Usuario', u.id, false)}
+                                  title="Copiar usuario"
+                                  className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 rounded-md text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer inline-flex items-center justify-center"
+                                >
+                                  {copiedId === `${u.id}-Usuario` ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400 italic font-sans">Sin usuario</span>
+                            )}
                             {u.colaborador_email && (
                               <div className="text-[11px] text-slate-400 truncate max-w-[200px]">
                                 {u.colaborador_email}
@@ -1539,35 +1561,39 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
                           </td>
 
                           <td className="py-3 px-4 font-mono text-xs whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1 bg-slate-100 dark:bg-[#1A1E29] px-2 py-1 rounded-lg border border-slate-200/80 dark:border-white/[0.08]">
-                              <span
-                                className={`font-semibold ${
-                                  isPwRev ? 'text-amber-600 dark:text-amber-300 select-all' : 'text-slate-400'
-                                }`}
-                              >
-                                {isPwRev ? u.password_actual : '••••••••••'}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => handleToggleRevealUserPw(u.id)}
-                                title={isPwRev ? 'Ocultar' : 'Ver por 10s'}
-                                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 rounded-md text-slate-400 hover:text-amber-500 cursor-pointer inline-flex items-center justify-center"
-                              >
-                                {isPwRev ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleCopyText(() => getUserPw(u.id), 'Contraseña', u.id, true)}
-                                title="Copiar clave"
-                                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 rounded-md text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer inline-flex items-center justify-center"
-                              >
-                                {copiedId === `${u.id}-Contraseña` ? (
-                                  <Check className="w-3.5 h-3.5 text-emerald-500" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
-                                )}
-                              </button>
-                            </div>
+                            {u.password_actual || u.has_password_actual ? (
+                              <div className="inline-flex items-center gap-1 bg-slate-100 dark:bg-[#1A1E29] px-2 py-1 rounded-lg border border-slate-200/80 dark:border-white/[0.08]">
+                                <span
+                                  className={`font-semibold ${
+                                    isPwRev ? 'text-amber-600 dark:text-amber-300 select-all' : 'text-slate-400'
+                                  }`}
+                                >
+                                  {isPwRev ? u.password_actual : '••••••••••'}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleRevealUserPw(u.id)}
+                                  title={isPwRev ? 'Ocultar' : 'Ver por 10s'}
+                                  className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 rounded-md text-slate-400 hover:text-amber-500 cursor-pointer inline-flex items-center justify-center"
+                                >
+                                  {isPwRev ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyText(() => getUserPw(u.id), 'Contraseña', u.id, true)}
+                                  title="Copiar clave"
+                                  className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 rounded-md text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer inline-flex items-center justify-center"
+                                >
+                                  {copiedId === `${u.id}-Contraseña` ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400 italic font-sans text-xs">Sin clave</span>
+                            )}
                             {u.ultimo_reseteo && (
                               <div className="text-[10px] text-slate-400 flex items-center gap-1 mt-0.5">
                                 <Clock className="w-3 h-3" />
@@ -1679,6 +1705,7 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
         autoHideFilteredCols={autoHideFilteredCols}
         revealedCredPwIds={revealedCredPwIds}
         copiedId={copiedId}
+        isAdmin={isAdmin}
         isAdminOrLeader={isAdminOrLeader}
         currentUserId={currentUser?.id}
         onToggleRevealCred={handleToggleRevealCred}
@@ -1707,8 +1734,10 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
         autoHideFilteredCols={autoHideFilteredCols}
         revealedLinkPwIds={revealedLinkPwIds}
         copiedId={copiedId}
+        isAdmin={isAdmin}
         isAdminOrLeader={isAdminOrLeader}
         currentUserId={currentUser?.id}
+        users={availableUsers}
         onToggleRevealLinkPw={handleToggleRevealLinkPw}
         onCopyText={handleCopyText}
         getLinkPw={getLinkPw}
@@ -1746,10 +1775,181 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
             </div>
 
             <form onSubmit={handleSaveUser} className="space-y-3.5 text-xs sm:text-sm">
+              {/* Plataforma + chips rápidos */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-medium text-slate-700 dark:text-slate-300">Plataforma *</label>
+                  {isAdminOrLeader && (
+                    <button
+                      type="button"
+                      onClick={() => openCatalogModalAt('plataformas')}
+                      className="text-sky-600 dark:text-sky-400 hover:underline text-[11px] font-semibold cursor-pointer"
+                    >
+                      + Gestionar
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  required
+                  list="plat-options"
+                  placeholder="Zimbra, Office 365, ERP, VPN..."
+                  value={userFormData.plataforma}
+                  onChange={(e) => handlePlataformaInputChange(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+                <datalist id="plat-options">
+                  {plataformasCatalog.map((p) => (
+                    <option key={p.id} value={p.nombre} />
+                  ))}
+                </datalist>
+                <div className="flex flex-wrap gap-1 mt-1.5">
+                  {(plataformasCatalog.length > 0
+                    ? plataformasCatalog.slice(0, 5).map((p) => p.nombre)
+                    : ['Zimbra', 'Office 365', 'ERP', 'VPN']
+                  ).map((platName) => (
+                    <button
+                      key={platName}
+                      type="button"
+                      onClick={() => handlePlataformaInputChange(platName)}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border transition-colors cursor-pointer ${
+                        userFormData.plataforma.toLowerCase() === platName.toLowerCase()
+                          ? 'bg-sky-600 text-white border-sky-600'
+                          : 'bg-slate-100 dark:bg-[#1A1E29] text-slate-600 dark:text-slate-400 border-slate-200 dark:border-white/10 hover:bg-slate-200 dark:hover:bg-[#222735]'
+                      }`}
+                    >
+                      {platName}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Colaborador + Usuario/Login (al menos uno) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Colaborador <span className="text-[10px] font-normal text-slate-400">(o usuario)</span>
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="ej. Luis Cordova"
+                    value={userFormData.colaborador_nombre}
+                    onChange={(e) => handleColaboradorNameChange(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    autoFocus={!editingPlatformUser}
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block font-medium text-slate-700 dark:text-slate-300">
+                      Usuario / Login
+                    </label>
+                    {isMailPlatform(userFormData.plataforma) && (
+                      <span className="text-[10px] text-sky-600 dark:text-sky-400 font-semibold">
+                        {selectedCorporateEntity === 'solopromo'
+                          ? 'Solopromo'
+                          : selectedCorporateEntity === 'hp'
+                          ? 'HP'
+                          : 'Marketing'}
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="ej. lcordova@..."
+                    value={userFormData.usuario_login}
+                    onChange={(e) =>
+                      setUserFormData({
+                        ...userFormData,
+                        usuario_login: e.target.value,
+                        colaborador_email: e.target.value,
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 font-mono text-xs"
+                  />
+                </div>
+              </div>
+
+              {isMailPlatform(userFormData.plataforma) && (
+                <div className="flex flex-wrap items-center gap-1 -mt-1">
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400 font-medium mr-1">
+                    Correo:
+                  </span>
+                  {(['marketing_alterno', 'solopromo', 'hp'] as CorporateEntity[]).map((entity) => (
+                    <button
+                      key={entity}
+                      type="button"
+                      onClick={() => handleSelectCorporateEntity(entity)}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border transition-colors cursor-pointer ${
+                        selectedCorporateEntity === entity
+                          ? 'bg-sky-600 text-white border-sky-600'
+                          : 'bg-slate-100 dark:bg-[#1A1E29] text-slate-600 dark:text-slate-400 border-slate-200 dark:border-white/10 hover:bg-slate-200 dark:hover:bg-[#222735]'
+                      }`}
+                    >
+                      {entity === 'marketing_alterno'
+                        ? 'Marketing Alterno'
+                        : entity === 'solopromo'
+                        ? 'Solopromo'
+                        : 'HP'}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Contraseña (opcional) + Empresa (opcional) */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="font-medium text-slate-700 dark:text-slate-300">Empresa *</label>
+                    <label className="font-medium text-slate-700 dark:text-slate-300">
+                      Contraseña <span className="text-[10px] font-normal text-slate-400">(opcional)</span>
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      {isMailPlatform(userFormData.plataforma) && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const pass = generateCorporatePassword(userFormData.colaborador_nombre);
+                              setUserFormData({ ...userFormData, password_actual: pass });
+                              onShowToast?.('Contraseña corporativa generada', 'info');
+                            }}
+                            className="text-sky-600 dark:text-sky-400 hover:underline text-[11px] font-semibold flex items-center gap-0.5 cursor-pointer"
+                          >
+                            <Sparkles className="w-3 h-3" />
+                            <span>Corp</span>
+                          </button>
+                          <span className="text-slate-300 dark:text-slate-600">·</span>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const pass = generateStrongPlatformPassword(14);
+                          setUserFormData({ ...userFormData, password_actual: pass });
+                          onShowToast?.('Contraseña segura generada', 'info');
+                        }}
+                        className="text-sky-600 dark:text-sky-400 hover:underline text-[11px] font-semibold flex items-center gap-0.5 cursor-pointer"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        <span>Generar</span>
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    type="text"
+                    placeholder={editingPlatformUser ? 'Vacío = conservar clave actual' : 'Opcional (puedes agregarla luego)'}
+                    value={userFormData.password_actual || ''}
+                    onChange={(e) => setUserFormData({ ...userFormData, password_actual: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 font-mono text-xs"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="font-medium text-slate-700 dark:text-slate-300">
+                      Empresa <span className="text-[10px] font-normal text-slate-400">(opcional)</span>
+                    </label>
                     {isAdminOrLeader && (
                       <button
                         type="button"
@@ -1761,7 +1961,6 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
                     )}
                   </div>
                   <select
-                    required
                     value={userFormData.empresa_id}
                     onChange={(e) => {
                       const newEmpId = Number(e.target.value);
@@ -1787,275 +1986,141 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, onShowToast }
                     }}
                     className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
                   >
-                    {empresas.map((emp) => (
-                      <option key={emp.id} value={emp.id}>
-                        {emp.nombre}
-                      </option>
-                    ))}
+                    {empresas.length === 0 ? (
+                      <option value={0}>General (automática)</option>
+                    ) : (
+                      empresas.map((emp) => (
+                        <option key={emp.id} value={emp.id}>
+                          {emp.nombre}
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
-
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="font-medium text-slate-700 dark:text-slate-300">Plataforma *</label>
-                    {isAdminOrLeader && (
-                      <button
-                        type="button"
-                        onClick={() => openCatalogModalAt('plataformas')}
-                        className="text-sky-600 dark:text-sky-400 hover:underline text-[11px] font-semibold cursor-pointer"
-                      >
-                        + Gestionar
-                      </button>
-                    )}
-                  </div>
-                  <input
-                    type="text"
-                    required
-                    list="plat-options"
-                    placeholder="Zimbra Mail, Active Directory..."
-                    value={userFormData.plataforma}
-                    onChange={(e) => handlePlataformaInputChange(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  />
-                  <datalist id="plat-options">
-                    {plataformasCatalog.map((p) => (
-                      <option key={p.id} value={p.nombre} />
-                    ))}
-                  </datalist>
-                </div>
               </div>
 
-              <div>
-                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Nombre Completo del Colaborador *
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="ej. Luis Cordova Lopez"
-                  value={userFormData.colaborador_nombre}
-                  onChange={(e) => handleColaboradorNameChange(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
-              </div>
+              {/* Sección colapsable: Más detalles */}
+              {(() => {
+                const extraCount = [
+                  userFormData.colaborador_cargo,
+                  userFormData.colaborador_telefono,
+                  userFormData.marca_id ? String(userFormData.marca_id) : '',
+                  userFormData.estado !== 'activo' ? userFormData.estado : '',
+                  userFormData.notas,
+                ].filter((v) => Boolean(String(v || '').trim())).length;
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="font-medium text-slate-700 dark:text-slate-300">Cargo / Área</label>
-                    {isAdminOrLeader && (
-                      <button
-                        type="button"
-                        onClick={() => openCatalogModalAt('cargos')}
-                        className="text-sky-600 dark:text-sky-400 hover:underline text-[11px] font-semibold cursor-pointer"
-                      >
-                        + Gestionar
-                      </button>
-                    )}
-                  </div>
-                  <input
-                    type="text"
-                    list="cargos-options"
-                    placeholder="Selecciona o escribe puesto..."
-                    value={userFormData.colaborador_cargo}
-                    onChange={(e) => setUserFormData({ ...userFormData, colaborador_cargo: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  />
-                  <datalist id="cargos-options">
-                    {cargosCatalog.map((c) => (
-                      <option key={c.id} value={c.nombre} />
-                    ))}
-                  </datalist>
-                </div>
-
-                <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Teléfono / WhatsApp
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="ej. 51987654321"
-                    value={userFormData.colaborador_telefono}
-                    onChange={(e) => setUserFormData({ ...userFormData, colaborador_telefono: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="block font-medium text-slate-700 dark:text-slate-300">
-                      Usuario / Email de Inicio *
-                    </label>
-                    {isMailPlatform(userFormData.plataforma) && (
-                      <span className="text-[10px] text-sky-600 dark:text-sky-400 font-semibold">
-                        Formato{' '}
-                        {selectedCorporateEntity === 'solopromo'
-                          ? 'Solopromo'
-                          : selectedCorporateEntity === 'hp'
-                          ? 'HP'
-                          : 'Marketing'}
+                return (
+                  <div className="border border-slate-200/80 dark:border-white/[0.08] rounded-xl overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowUserAdvancedFields((v) => !v)}
+                      className="w-full flex items-center justify-between px-3 py-2 bg-slate-50/80 dark:bg-[#1A1E29] text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.05] transition-colors cursor-pointer"
+                    >
+                      <span>
+                        Más detalles (opcional)
+                        {extraCount > 0 ? ` · ${extraCount} con datos` : ''}
                       </span>
-                    )}
-                  </div>
-                  <input
-                    type="text"
-                    required
-                    placeholder="ej. lcordova@marketing-alterno.com"
-                    value={userFormData.usuario_login}
-                    onChange={(e) =>
-                      setUserFormData({
-                        ...userFormData,
-                        usuario_login: e.target.value,
-                        colaborador_email: e.target.value,
-                      })
-                    }
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 font-mono text-xs"
-                  />
-
-                  {isMailPlatform(userFormData.plataforma) && (
-                    <div className="mt-1.5 space-y-1">
-                      <span className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">
-                        Formato por entidad:
-                      </span>
-                      <div className="flex flex-wrap items-center gap-1">
-                        {(['marketing_alterno', 'solopromo', 'hp'] as CorporateEntity[]).map((entity) => (
-                          <button
-                            key={entity}
-                            type="button"
-                            onClick={() => handleSelectCorporateEntity(entity)}
-                            className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border transition-colors cursor-pointer ${
-                              selectedCorporateEntity === entity
-                                ? 'bg-sky-600 text-white border-sky-600'
-                                : 'bg-slate-100 dark:bg-[#1A1E29] text-slate-600 dark:text-slate-400 border-slate-200 dark:border-white/10 hover:bg-slate-200 dark:hover:bg-[#222735]'
-                            }`}
-                          >
-                            {entity === 'marketing_alterno'
-                              ? 'Marketing Alterno'
-                              : entity === 'solopromo'
-                              ? 'Solopromo'
-                              : 'HP'}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="font-medium text-slate-700 dark:text-slate-300">Contraseña *</label>
-                    <div className="flex items-center gap-1.5">
-                      {isMailPlatform(userFormData.plataforma) ? (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const pass = generateCorporatePassword(userFormData.colaborador_nombre);
-                              setUserFormData({ ...userFormData, password_actual: pass });
-                              onShowToast?.('Contraseña corporativa generada', 'info');
-                            }}
-                            className="text-sky-600 dark:text-sky-400 hover:underline text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
-                          >
-                            <Sparkles className="w-3 h-3" />
-                            <span>Corp</span>
-                          </button>
-                          <span className="text-slate-300 dark:text-slate-600">·</span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const pass = generateStrongPlatformPassword(14);
-                              setUserFormData({ ...userFormData, password_actual: pass });
-                              onShowToast?.('Contraseña aleatoria generada', 'info');
-                            }}
-                            className="text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 text-[11px] font-medium cursor-pointer"
-                          >
-                            Aleatoria
-                          </button>
-                        </>
+                      {showUserAdvancedFields ? (
+                        <ChevronUp className="w-4 h-4 text-slate-400" />
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const pass = generateStrongPlatformPassword(14);
-                            setUserFormData({ ...userFormData, password_actual: pass });
-                            onShowToast?.('Contraseña segura generada', 'info');
-                          }}
-                          className="text-sky-600 dark:text-sky-400 hover:underline text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
-                        >
-                          <Sparkles className="w-3 h-3" />
-                          <span>Clave Segura</span>
-                        </button>
+                        <ChevronDown className="w-4 h-4 text-slate-400" />
                       )}
-                    </div>
-                  </div>
-                  <input
-                    type="text"
-                    required={!editingPlatformUser}
-                    placeholder={editingPlatformUser ? 'Dejar vacío para conservar clave actual' : 'Clave'}
-                    value={userFormData.password_actual || ''}
-                    onChange={(e) => setUserFormData({ ...userFormData, password_actual: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 font-mono text-xs"
-                  />
-                </div>
-              </div>
+                    </button>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Estado de la Cuenta
-                  </label>
-                  <select
-                    value={userFormData.estado}
-                    onChange={(e) => setUserFormData({ ...userFormData, estado: e.target.value as any })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 font-medium"
-                  >
-                    <option value="activo">Activa (Ya creada en plataforma)</option>
-                    <option value="por_crear">Por Crear (Alta previa / Pendiente)</option>
-                    <option value="suspendido">Suspendida temporalmente</option>
-                    <option value="baja">De Baja (Ex-colaborador)</option>
-                  </select>
-                </div>
+                    {showUserAdvancedFields && (
+                      <div className="p-3 space-y-3 bg-white dark:bg-[#161922]">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <div className="flex items-center justify-between mb-1">
+                              <label className="font-medium text-slate-700 dark:text-slate-300">Cargo / Área</label>
+                              {isAdminOrLeader && (
+                                <button
+                                  type="button"
+                                  onClick={() => openCatalogModalAt('cargos')}
+                                  className="text-sky-600 dark:text-sky-400 hover:underline text-[11px] font-semibold cursor-pointer"
+                                >
+                                  + Gestionar
+                                </button>
+                              )}
+                            </div>
+                            <input
+                              type="text"
+                              list="cargos-options"
+                              placeholder="Selecciona o escribe puesto..."
+                              value={userFormData.colaborador_cargo}
+                              onChange={(e) => setUserFormData({ ...userFormData, colaborador_cargo: e.target.value })}
+                              className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                            />
+                            <datalist id="cargos-options">
+                              {cargosCatalog.map((c) => (
+                                <option key={c.id} value={c.nombre} />
+                              ))}
+                            </datalist>
+                          </div>
 
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="font-medium text-slate-700 dark:text-slate-300">Marca / Sede</label>
-                    {isAdminOrLeader && (
-                      <button
-                        type="button"
-                        onClick={() => openCatalogModalAt('empresas')}
-                        className="text-sky-600 dark:text-sky-400 hover:underline text-[11px] font-semibold cursor-pointer"
-                      >
-                        + Gestionar
-                      </button>
+                          <div>
+                            <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                              Teléfono / WhatsApp
+                            </label>
+                            <input
+                              type="text"
+                              placeholder="ej. 51987654321"
+                              value={userFormData.colaborador_telefono}
+                              onChange={(e) => setUserFormData({ ...userFormData, colaborador_telefono: e.target.value })}
+                              className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                              Estado de la Cuenta
+                            </label>
+                            <select
+                              value={userFormData.estado}
+                              onChange={(e) => setUserFormData({ ...userFormData, estado: e.target.value as any })}
+                              className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 font-medium"
+                            >
+                              <option value="activo">Activa (Ya creada en plataforma)</option>
+                              <option value="por_crear">Por Crear (Pendiente)</option>
+                              <option value="suspendido">Suspendida temporalmente</option>
+                              <option value="baja">De Baja (Ex-colaborador)</option>
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Marca / Sede</label>
+                            <select
+                              value={userFormData.marca_id}
+                              onChange={(e) => setUserFormData({ ...userFormData, marca_id: Number(e.target.value) })}
+                              className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                            >
+                              <option value={0}>General (Sin marca específica)</option>
+                              {formSelectedEmpresaMarcas.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.nombre}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Notas de Soporte</label>
+                          <input
+                            type="text"
+                            placeholder="ej. Solicitó cambio de clave, carpeta asignada, etc."
+                            value={userFormData.notas}
+                            onChange={(e) => setUserFormData({ ...userFormData, notas: e.target.value })}
+                            className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 text-xs"
+                          />
+                        </div>
+                      </div>
                     )}
                   </div>
-                  <select
-                    value={userFormData.marca_id}
-                    onChange={(e) => setUserFormData({ ...userFormData, marca_id: Number(e.target.value) })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  >
-                    <option value={0}>General (Sin marca específica)</option>
-                    {formSelectedEmpresaMarcas.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.nombre}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Notas de Soporte</label>
-                <input
-                  type="text"
-                  placeholder="ej. Solicitó cambio de clave el 15/01, carpeta asignada, etc."
-                  value={userFormData.notas}
-                  onChange={(e) => setUserFormData({ ...userFormData, notas: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 text-xs"
-                />
-              </div>
+                );
+              })()}
 
               <div className="pt-3 flex items-center justify-end gap-2 border-t border-slate-200/80 dark:border-white/[0.08]">
                 <button

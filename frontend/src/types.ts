@@ -32,6 +32,7 @@ export interface Actividad {
   tipo_vinculo?: 'continuacion' | 'bloqueado_por' | 'subtarea' | 'relacionada' | string;
   comentarios?: string;
   is_rollover?: boolean;
+  rollover_dismissed?: boolean;
   updated_at?: string;
   created_at?: string;
   tiempo_acumulado_min?: number;
@@ -366,7 +367,10 @@ export interface QuickLink {
   password?: string | null;
   has_password?: boolean;
   secret_locked?: boolean;
-  visibilidad: 'personal' | 'equipo' | 'global';
+  visibilidad: 'personal' | 'compartida' | 'equipo' | 'global';
+  shared_with?: number[];
+  shared_with_names?: string[];
+  can_manage?: boolean;
   team_id?: number | null;
   team_name?: string | null;
   author_name?: string | null;
@@ -410,6 +414,7 @@ export interface ItCredential {
   author_name?: string;
   can_view?: boolean;
   can_edit?: boolean;
+  can_manage_permissions?: boolean;
   created_at?: string;
   updated_at?: string;
 }

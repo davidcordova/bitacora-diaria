@@ -18,6 +18,9 @@ const ManualView = lazy(() => import('./components/ManualView').then((m) => ({ d
 const NotasView = lazy(() => import('./components/notas/NotasView').then((m) => ({ default: m.NotasView })));
 const NotaContextDrawer = lazy(() => import('./components/notas/NotaContextDrawer').then((m) => ({ default: m.NotaContextDrawer })));
 const NotaModal = lazy(() => import('./components/notas/NotaModal').then((m) => ({ default: m.NotaModal })));
+const MoverActividadANotaModal = lazy(() =>
+  import('./components/notas/MoverActividadANotaModal').then((m) => ({ default: m.MoverActividadANotaModal }))
+);
 const ActividadModal = lazy(() => import('./components/ActividadModal').then((m) => ({ default: m.ActividadModal })));
 const WhatsAppShareModal = lazy(() => import('./components/WhatsAppShareModal').then((m) => ({ default: m.WhatsAppShareModal })));
 const UserProfileModal = lazy(() => import('./components/UserProfileModal').then((m) => ({ default: m.UserProfileModal })));
@@ -30,6 +33,7 @@ import { BottomNav } from './components/BottomNav';
 import { TopHeader } from './components/TopHeader';
 import { ToastContainer, ToastMessage, ToastType } from './components/Toast';
 import { Bitacora, Actividad, EstadoActividad, ViewMode, User, Team, SystemSettings, SystemNotification, Nota, ChecklistItemNota, NotaPrefillActividad } from './types';
+import type { MoverActividadANotaPayload } from './components/notas/MoverActividadANotaModal';
 import { buildPrefillFromNota } from './components/notas/notaStyles';
 import { defaultBitacora } from './utils/initialData';
 import { api, getAuthToken } from './services/api';
@@ -127,6 +131,7 @@ export function App() {
   const [fullNotaModalOpen, setFullNotaModalOpen] = useState(false);
   const [editingFullNota, setEditingFullNota] = useState<Nota | null>(null);
   const [convertNotaPrefill, setConvertNotaPrefill] = useState<NotaPrefillActividad | null>(null);
+  const [moveToNotaTarget, setMoveToNotaTarget] = useState<{ actividad: Actividad; index: number } | null>(null);
   const [notasHoy, setNotasHoy] = useState<Nota[]>([]);
   const headerSaveTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   useModalBehavior(quickCierreModalOpen, () => setQuickCierreModalOpen(false));
@@ -323,6 +328,52 @@ export function App() {
     } catch (err: any) {
       setAutoSaveStatus('error');
       showToast('error', err?.message || 'No se pudo convertir la nota en actividad');
+    }
+  };
+
+  const handleOpenMoveToNota = (actividad: Actividad, index: number) => {
+    if (!isPersistedId(actividad.id)) {
+      showToast('info', 'Espera un momento a que se guarde la actividad antes de moverla a Notas');
+      return;
+    }
+    setMoveToNotaTarget({ actividad, index });
+  };
+
+  const handleConfirmMoveToNota = async (payload: MoverActividadANotaPayload) => {
+    if (!moveToNotaTarget || !isPersistedId(moveToNotaTarget.actividad.id)) return;
+    const effectiveUser = activeProxyUser || currentUser;
+    const targetFecha = bitacora.fecha || getTodayLocalDateStr();
+    const actId = Number(moveToNotaTarget.actividad.id);
+    try {
+      setAutoSaveStatus('saving');
+      const res = await api.convertirActividadANota(actId, payload);
+      if (res.bitacora_actividades && targetFecha === bitacora.fecha) {
+        const colab = effectiveUser?.full_name || bitacora.colaborador;
+        const uid = effectiveUser?.id;
+        setBitacora((prev) => {
+          const synced: Bitacora = {
+            ...prev,
+            id: res.bitacora_id || prev.id,
+            tiempo_total_min: res.tiempo_total_min ?? prev.tiempo_total_min,
+            actividades: res.bitacora_actividades,
+          };
+          if (uid) lastSavedSignature.current = getBitacoraSignature(synced, colab, uid);
+          return synced;
+        });
+      }
+      setAutoSaveStatus('saved');
+      setLastSavedTime(new Date());
+      setMoveToNotaTarget(null);
+      refreshNotasHoy(targetFecha);
+      if (res.accion_aplicada === 'retirada') {
+        refreshPapeleraCount();
+        showToast('success', 'Actividad movida a Notas y retirada de hoy (no se arrastrará mañana)');
+      } else {
+        showToast('success', 'Nota creada y vinculada. Se pausó el arrastre automático de esta actividad');
+      }
+    } catch (err: any) {
+      setAutoSaveStatus('error');
+      throw err;
     }
   };
 
@@ -1696,6 +1747,7 @@ export function App() {
                 isJornadaClosed={isGenerated}
                 notasRecordatorio={notasHoy}
                 onOpenNotaContext={(notaId) => setNoteDrawer({ open: true, mode: 'inspect', notaId })}
+                onMoveToNota={handleOpenMoveToNota}
               />
 
               <CierreJornada
@@ -1730,6 +1782,7 @@ export function App() {
               fecha={bitacora.fecha}
               onDateChange={handleDateChange}
               onOpenNotaContext={(notaId) => setNoteDrawer({ open: true, mode: 'inspect', notaId })}
+              onMoveToNota={handleOpenMoveToNota}
             />
           )}
 
@@ -1795,6 +1848,7 @@ export function App() {
           {viewMode === 'vault' && (
             <VaultView
               currentUser={currentUser}
+              users={users}
               onShowToast={(msg, type) => showToast(type || 'info', msg)}
             />
           )}
@@ -2034,6 +2088,15 @@ export function App() {
             existingActividades={bitacora.actividades}
             defaultEstado={convertNotaPrefill.estadoInicial || 'en_proceso'}
             prefillFromNota={convertNotaPrefill}
+          />
+        )}
+
+        {moveToNotaTarget && (
+          <MoverActividadANotaModal
+            isOpen={Boolean(moveToNotaTarget)}
+            onClose={() => setMoveToNotaTarget(null)}
+            actividad={moveToNotaTarget.actividad}
+            onConfirm={handleConfirmMoveToNota}
           />
         )}
       </Suspense>

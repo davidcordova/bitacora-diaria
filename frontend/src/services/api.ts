@@ -1,4 +1,4 @@
-import { Bitacora, User, EstadoActividad, Team, DashboardStats, Actividad, Evidencia, SystemSettings, ActividadPapelera, LiveFeedActividad, Sugerencia, ActividadReferencia, SystemNotification, QuickLink, ItEmpresa, ItMarca, ItCredential, ItCredentialPermission, ItPlatformUser, ItPlataforma, ItCargo, UserDelegation, RevisionDecision, RevisionResult, Nota, ChecklistItemNota } from '../types';
+import { Bitacora, User, EstadoActividad, Team, DashboardStats, Actividad, Evidencia, SystemSettings, ActividadPapelera, LiveFeedActividad, Sugerencia, ActividadReferencia, SystemNotification, QuickLink, ItEmpresa, ItMarca, ItCredential, ItCredentialPermission, ItPlatformUser, ItPlataforma, ItCargo, UserDelegation, RevisionDecision, RevisionResult, Nota, ChecklistItemNota, TipoNota, VisibilidadNota, ColorAcentoNota } from '../types';
 import { safeSetItem, safeParseJson } from '../utils/safeStorage';
 
 const API_BASE = '/api';
@@ -53,7 +53,7 @@ const authFetch = async (input: string, init: RequestInit = {}): Promise<Respons
     headers.set('Authorization', `Bearer ${token}`);
   }
   const vt = getVaultToken();
-  if (vt && input.includes('/it-vault') && !headers.has('X-Vault-Token')) {
+  if (vt && (input.includes('/it-vault') || input.includes('/quick-links')) && !headers.has('X-Vault-Token')) {
     headers.set('X-Vault-Token', vt);
   }
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
@@ -1294,6 +1294,14 @@ export const api = {
     return res.json();
   },
 
+  async logPlatformUserAudit(platformUserId: number, action: string = 'view_password'): Promise<void> {
+    await authFetch(`${API_BASE}/it-vault/platform-users/${platformUserId}/audit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }),
+    });
+  },
+
   // ================= GESTIÓN DE CATÁLOGOS TI =================
   async getItPlataformas(): Promise<ItPlataforma[]> {
     const res = await authFetch(`${API_BASE}/it-vault/plataformas`);
@@ -1741,6 +1749,42 @@ export const api = {
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: 'Error al convertir nota en actividad' }));
       throw new Error(err.error || 'Error al convertir nota en actividad');
+    }
+    return res.json();
+  },
+
+  async convertirActividadANota(
+    actId: number,
+    payload: {
+      titulo?: string;
+      contenido?: string;
+      tipo_nota?: TipoNota;
+      visibilidad?: VisibilidadNota;
+      shared_with?: number[];
+      para_cliente?: string;
+      etiquetas?: string[];
+      color_acento?: ColorAcentoNota;
+      is_pinned?: boolean;
+      fecha_recordatorio?: string | null;
+      accion_actividad?: 'auto' | 'retirar' | 'pausar';
+    } = {}
+  ): Promise<{
+    success: boolean;
+    accion_aplicada: 'retirada' | 'pausada';
+    nota: Nota;
+    actividad_id: number;
+    bitacora_id: number;
+    bitacora_actividades: Actividad[];
+    tiempo_total_min: number;
+  }> {
+    const res = await authFetch(`${API_BASE}/actividades/${actId}/convertir-a-nota`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: 'Error al mover la actividad a Notas' }));
+      throw new Error(err.error || 'Error al mover la actividad a Notas');
     }
     return res.json();
   },

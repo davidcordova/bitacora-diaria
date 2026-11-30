@@ -549,6 +549,61 @@ def mark_lineage_rollover_dismissed(cursor, act_ids):
             pass
 
 
+def dismiss_activity_rollover_chain(cursor, act_id, owner_uid=None, owner_colab=None, fecha=None, descripcion=None):
+    """
+    Pausa definitivamente el arrastre automático (rollover) de una actividad:
+      1) Marca `rollover_dismissed = 1` en todos sus ancestros de continuación.
+      2) Marca `rollover_dismissed = 1` y limpia `last_stagnant_notified_at` en la actividad actual.
+      3) Marca `rollover_dismissed = 1` en instancias previas abiertas del mismo colaborador con la misma
+         descripción normalizada (`b.fecha <= fecha`), cubriendo cadenas rotas históricamente.
+    """
+    mark_lineage_rollover_dismissed(cursor, [act_id])
+    cursor.execute(
+        "UPDATE actividades SET rollover_dismissed = 1, last_stagnant_notified_at = NULL WHERE id = ?",
+        (act_id,),
+    )
+
+    desc_key = normalize_desc_key(descripcion)
+    colab_clean = (owner_colab or '').strip().lower()
+    if desc_key and fecha and (owner_uid or colab_clean):
+        if owner_uid:
+            cand_rows = cursor.execute(
+                '''
+                SELECT a.id, a.descripcion
+                FROM actividades a
+                JOIN bitacoras b ON a.bitacora_id = b.id
+                WHERE (b.user_id = ? OR LOWER(TRIM(b.colaborador)) = ?)
+                  AND b.fecha <= ?
+                  AND a.estado != 'completada'
+                  AND (a.is_deleted IS NULL OR a.is_deleted = 0)
+                  AND COALESCE(a.rollover_dismissed, 0) = 0
+                ''',
+                (int(owner_uid), colab_clean, fecha),
+            ).fetchall()
+        else:
+            cand_rows = cursor.execute(
+                '''
+                SELECT a.id, a.descripcion
+                FROM actividades a
+                JOIN bitacoras b ON a.bitacora_id = b.id
+                WHERE LOWER(TRIM(b.colaborador)) = ?
+                  AND b.fecha <= ?
+                  AND a.estado != 'completada'
+                  AND (a.is_deleted IS NULL OR a.is_deleted = 0)
+                  AND COALESCE(a.rollover_dismissed, 0) = 0
+                ''',
+                (colab_clean, fecha),
+            ).fetchall()
+
+        matching_ids = [cr['id'] for cr in cand_rows if normalize_desc_key(cr['descripcion']) == desc_key]
+        if matching_ids:
+            ph = ','.join(['?'] * len(matching_ids))
+            cursor.execute(
+                f"UPDATE actividades SET rollover_dismissed = 1, last_stagnant_notified_at = NULL WHERE id IN ({ph})",
+                matching_ids,
+            )
+
+
 def relink_children_before_delete(cursor, del_ids):
     """
     Antes de eliminar definitivamente una o varias actividades, reconecta a sus hijos

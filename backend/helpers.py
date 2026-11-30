@@ -174,7 +174,12 @@ def format_actividad_dict(act_row, users_map=None, fecha=None):
             days_inactive = 0
 
     a_dict['dias_sin_cambio'] = days_inactive
-    a_dict['is_stagnant'] = bool(days_inactive >= 7 and a_dict.get('estado') != 'completada')
+    a_dict['rollover_dismissed'] = bool(a_dict.get('rollover_dismissed'))
+    a_dict['is_stagnant'] = bool(
+        days_inactive >= 7
+        and a_dict.get('estado') != 'completada'
+        and not a_dict['rollover_dismissed']
+    )
     return a_dict
 
 

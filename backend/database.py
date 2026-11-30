@@ -479,7 +479,8 @@ def init_db():
             color TEXT DEFAULT '#00F0FF',
             usuario TEXT,
             password TEXT,
-            visibilidad TEXT CHECK(visibilidad IN ('personal', 'equipo', 'global')) DEFAULT 'personal',
+            visibilidad TEXT CHECK(visibilidad IN ('personal', 'compartida', 'equipo', 'global')) DEFAULT 'personal',
+            shared_with TEXT DEFAULT '[]',
             team_id INTEGER,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -665,6 +666,21 @@ def init_db():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_platform_users_emp_plat ON it_platform_users(empresa_id, plataforma)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_platform_users_colab ON it_platform_users(colaborador_nombre)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_platform_users_login ON it_platform_users(usuario_login)")
+
+    # 6.9 Bóveda IT: Auditoría de Consultas, Ediciones y Reseteos en Directorio de Cuentas
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS it_platform_user_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            platform_user_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            ip_or_agent TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (platform_user_id) REFERENCES it_platform_users(id) ON DELETE CASCADE,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_platform_user_audit_pu ON it_platform_user_audit(platform_user_id, created_at DESC)")
 
     # PRODUCCIÓN: limpieza Única de datos semilla de prueba. Antes se ejecutaba en CADA arranque
     # (borrando cualquier credencial/enlace real que coincidiera con esos nombres) y, en una base
@@ -1079,6 +1095,76 @@ def _mig_006_performance_indexes_and_hygiene(cursor):
     cursor.execute("PRAGMA optimize")
 
 
+def _mig_007_vault_sharing_and_platform_audit(cursor):
+    """
+    Migración no destructiva v7:
+    1. Habilita visibilidad 'compartida' y columna `shared_with` en `quick_links`.
+    2. Crea tabla `it_platform_user_audit` e índice de auditoría para el Directorio de Cuentas.
+    """
+    row = cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'quick_links'"
+    ).fetchone()
+    cols = {c[1] for c in cursor.execute("PRAGMA table_info(quick_links)").fetchall()}
+    table_sql = (row[0] or '') if row else ''
+
+    if "'compartida'" not in table_sql or 'shared_with' not in cols:
+        cursor.execute("DROP TABLE IF EXISTS quick_links_v7")
+        cursor.execute('''
+            CREATE TABLE quick_links_v7 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                titulo TEXT NOT NULL,
+                url TEXT NOT NULL,
+                categoria TEXT DEFAULT 'General',
+                descripcion TEXT,
+                icono TEXT DEFAULT 'Link',
+                color TEXT DEFAULT '#00F0FF',
+                usuario TEXT,
+                password TEXT,
+                visibilidad TEXT CHECK(visibilidad IN ('personal', 'compartida', 'equipo', 'global')) DEFAULT 'personal',
+                shared_with TEXT DEFAULT '[]',
+                team_id INTEGER,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE SET NULL
+            )
+        ''')
+        shared_expr = "COALESCE(shared_with, '[]')" if 'shared_with' in cols else "'[]'"
+        cursor.execute(f'''
+            INSERT INTO quick_links_v7 (
+                id, user_id, titulo, url, categoria, descripcion, icono, color,
+                usuario, password, visibilidad, shared_with, team_id, created_at, updated_at
+            )
+            SELECT
+                id, user_id, titulo, url, categoria, descripcion, icono, color,
+                usuario, password,
+                CASE WHEN visibilidad IN ('personal', 'compartida', 'equipo', 'global') THEN visibilidad ELSE 'personal' END,
+                {shared_expr},
+                team_id, created_at, updated_at
+            FROM quick_links
+        ''')
+        cursor.execute("DROP TABLE quick_links")
+        cursor.execute("ALTER TABLE quick_links_v7 RENAME TO quick_links")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_quicklinks_user ON quick_links(user_id, visibilidad)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_quicklinks_team ON quick_links(team_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_quicklinks_vis_updated ON quick_links(visibilidad, updated_at DESC)")
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS it_platform_user_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            platform_user_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            ip_or_agent TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (platform_user_id) REFERENCES it_platform_users(id) ON DELETE CASCADE,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_platform_user_audit_pu ON it_platform_user_audit(platform_user_id, created_at DESC)")
+
+
 MIGRATIONS = [
     (1, 'flag_weak_passwords', _mig_001_flag_weak_passwords),
     (2, 'normalize_existing_client_names', _mig_002_normalize_client_names),
@@ -1086,6 +1172,7 @@ MIGRATIONS = [
     (4, 'close_completed_continuation_lineages', _mig_004_close_completed_continuation_lineages),
     (5, 'create_notas_and_links', _mig_005_create_notas_and_links),
     (6, 'performance_indexes_and_hygiene', _mig_006_performance_indexes_and_hygiene),
+    (7, 'vault_sharing_and_platform_audit', _mig_007_vault_sharing_and_platform_audit),
 ]
 
 EXPECTED_SCHEMA_VERSION = max(v for v, _, _ in MIGRATIONS)

@@ -62,8 +62,19 @@ def test_rbac_vault_quicklinks_buzon_and_activity_ownership(client, admin, make_
     analista_b = make_user(role='analista')
     lider = make_user(role='lider')
 
-    # 1. Analista bloqueado de platform-users y catálogos de bóveda; líder y admin permitidos
-    assert client.get('/api/it-vault/platform-users', headers=analista_a['h']).status_code == 403
+    # 1. Analista/Soporte puede leer y alimentar platform-users, pero NO eliminar definitivo ni crear catálogos
+    assert client.get('/api/it-vault/platform-users', headers=analista_a['h']).status_code == 200
+    emp_id = client.post('/api/it-vault/empresas', json={'nombre': 'Empresa RBAC v7'}, headers=admin['h']).json['id']
+    r_pu = client.post('/api/it-vault/platform-users', json={
+        'empresa_id': emp_id,
+        'plataforma': 'Zimbra',
+        'colaborador_nombre': 'Soporte Alta',
+        'usuario_login': 'soporte.alta',
+        'password_actual': 'Temp#1234',
+    }, headers=analista_a['h'])
+    assert r_pu.status_code == 201
+    pu_id = r_pu.json['id']
+    assert client.delete(f'/api/it-vault/platform-users/{pu_id}', headers=analista_a['h']).status_code == 403
     assert client.post('/api/it-vault/empresas', json={'nombre': 'Bloqueada'}, headers=analista_a['h']).status_code == 403
     assert client.get('/api/it-vault/platform-users', headers=lider['h']).status_code == 200
 

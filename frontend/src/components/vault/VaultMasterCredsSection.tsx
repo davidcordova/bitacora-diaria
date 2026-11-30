@@ -19,6 +19,8 @@ import {
   Trash2,
   Sparkles,
   ShieldCheck,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import {
   ItCredential,
@@ -48,6 +50,7 @@ interface VaultMasterCredsSectionProps {
   autoHideFilteredCols: boolean;
   revealedCredPwIds: Record<number, boolean>;
   copiedId: string | null;
+  isAdmin?: boolean;
   isAdminOrLeader?: boolean;
   currentUserId?: number;
   onToggleRevealCred: (credId: number) => void;
@@ -84,7 +87,8 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
   autoHideFilteredCols,
   revealedCredPwIds,
   copiedId,
-  isAdminOrLeader,
+  isAdmin,
+  isAdminOrLeader: _isAdminOrLeader,
   currentUserId,
   onToggleRevealCred,
   onCopyText,
@@ -98,6 +102,7 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
   onShowToast,
 }) => {
   const [editingCred, setEditingCred] = useState<ItCredential | null>(null);
+  const [showCredAdvancedFields, setShowCredAdvancedFields] = useState<boolean>(false);
   const [selectedCredForPerms, setSelectedCredForPerms] = useState<ItCredential | null>(null);
   const [credPermissions, setCredPermissions] = useState<ItCredentialPermission[]>([]);
   const [savingPerms, setSavingPerms] = useState(false);
@@ -106,7 +111,7 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
     empresa_id: 0,
     marca_id: 0,
     plataforma: '',
-    tipo_servicio: 'Correo Corporativo',
+    tipo_servicio: 'General',
     url_acceso: '',
     usuario_login: '',
     password_secret: '',
@@ -151,38 +156,42 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
   }, [autoHideFilteredCols, isEmpresaFiltered, isMarcaFiltered, isTipoServicioFiltered]);
 
   const handleOpenCredModal = (cred?: ItCredential) => {
-    if (empresas.length === 0) {
-      onShowToast?.('Primero debes crear al menos una empresa', 'info');
-      onOpenCatalogModal('empresas');
-      return;
-    }
     if (cred) {
       setEditingCred(cred);
       setCredFormData({
-        empresa_id: cred.empresa_id,
+        empresa_id: cred.empresa_id || 0,
         marca_id: cred.marca_id || 0,
         plataforma: cred.plataforma,
-        tipo_servicio: cred.tipo_servicio || 'Correo Corporativo',
+        tipo_servicio: cred.tipo_servicio || 'General',
         url_acceso: cred.url_acceso || '',
-        usuario_login: cred.usuario_login,
+        usuario_login: cred.usuario_login || '',
         password_secret: cred.password_secret || '',
         notas: cred.notas || '',
         tipo_cuenta: cred.tipo_cuenta || 'operativa',
       });
+      setShowCredAdvancedFields(
+        Boolean(
+          cred.marca_id ||
+            cred.notas ||
+            (cred.tipo_cuenta && cred.tipo_cuenta !== 'operativa') ||
+            (cred.tipo_servicio && cred.tipo_servicio !== 'General')
+        )
+      );
     } else {
       setEditingCred(null);
       const defaultEmp = empresas[0];
       setCredFormData({
-        empresa_id: defaultEmp.id,
-        marca_id: defaultEmp.marcas && defaultEmp.marcas.length > 0 ? defaultEmp.marcas[0].id : 0,
-        plataforma: plataformasCatalog.length > 0 ? plataformasCatalog[0].nombre : 'Zimbra Mail',
-        tipo_servicio: 'Correo Corporativo',
+        empresa_id: defaultEmp?.id || 0,
+        marca_id: defaultEmp?.marcas && defaultEmp.marcas.length > 0 ? defaultEmp.marcas[0].id : 0,
+        plataforma: '',
+        tipo_servicio: 'General',
         url_acceso: '',
         usuario_login: '',
-        password_secret: generateVaultPassword(14),
+        password_secret: '',
         notas: '',
         tipo_cuenta: 'operativa',
       });
+      setShowCredAdvancedFields(false);
     }
     setIsCredModalOpen(true);
   };
@@ -190,18 +199,33 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
   const handleSaveCredential = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentUserId) return;
+    const hasSecretNow =
+      Boolean((credFormData.password_secret || '').trim()) || Boolean(editingCred?.has_password_secret);
+    if (
+      !credFormData.plataforma.trim() ||
+      (!credFormData.usuario_login.trim() && !hasSecretNow && !credFormData.url_acceso.trim())
+    ) {
+      onShowToast?.(
+        'Indica la plataforma y al menos un dato de acceso (usuario, contraseña/token o URL)',
+        'error'
+      );
+      return;
+    }
     try {
+      const payload = {
+        ...credFormData,
+        empresa_id: credFormData.empresa_id ? Number(credFormData.empresa_id) : undefined,
+        marca_id: credFormData.marca_id ? Number(credFormData.marca_id) : undefined,
+      };
       if (editingCred) {
         await api.updateItCredential(editingCred.id, {
-          ...credFormData,
-          marca_id: credFormData.marca_id ? Number(credFormData.marca_id) : undefined,
+          ...payload,
           updated_by: currentUserId,
         });
         onShowToast?.('Credencial actualizada', 'success');
       } else {
         await api.createItCredential({
-          ...credFormData,
-          marca_id: credFormData.marca_id ? Number(credFormData.marca_id) : undefined,
+          ...payload,
           created_by: currentUserId,
         });
         onShowToast?.('Credencial registrada', 'success');
@@ -431,6 +455,11 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
             </div>
           )}
 
+          <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-50/70 dark:bg-amber-500/10 border border-amber-200/80 dark:border-amber-500/20 text-xs text-amber-800 dark:text-amber-300">
+            <Shield className="w-3.5 h-3.5 shrink-0" />
+            <span>Acceso restringido: solo el administrador, el creador y los usuarios autorizados ven cada credencial.</span>
+          </div>
+
           {loadingVault ? (
             <div className="text-center py-16 text-slate-400 dark:text-slate-500 flex flex-col items-center gap-2">
               <RefreshCw className="w-6 h-6 animate-spin text-sky-500" />
@@ -440,14 +469,17 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
             <div className="text-center py-16 bg-white dark:bg-[#161922] border border-dashed border-slate-300 dark:border-white/15 rounded-2xl p-6">
               <Shield className="w-12 h-12 mx-auto text-slate-300 dark:text-slate-600 mb-2" />
               <p className="text-base font-semibold text-slate-700 dark:text-slate-300">
-                No hay credenciales maestras registradas
+                No hay credenciales maestras registradas o asignadas a tu usuario
               </p>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {credentials.map((cred) => {
                 const isPwRevealed = Boolean(revealedCredPwIds[cred.id]);
-                const canEdit = Boolean(cred.can_edit) || isAdminOrLeader;
+                const isOwner = Boolean(currentUserId && cred.created_by === currentUserId);
+                const canEdit = Boolean(cred.can_edit) || Boolean(isAdmin) || isOwner;
+                const canManagePerms = Boolean(cred.can_manage_permissions) || Boolean(isAdmin) || isOwner;
+                const canDelete = Boolean(isAdmin) || isOwner;
 
                 return (
                   <div
@@ -498,61 +530,71 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
                         )}
                       </div>
 
-                      <div className="bg-slate-50 dark:bg-[#1A1E29] rounded-xl p-3 border border-slate-200/80 dark:border-white/[0.08] space-y-2 mb-3 font-mono text-xs">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-slate-500 dark:text-slate-400 text-[11px] shrink-0">Usuario:</span>
-                          <div className="flex items-center gap-1 justify-end min-w-0">
-                            <span className="text-slate-800 dark:text-slate-200 font-semibold truncate select-all">
-                              {cred.usuario_login}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => onCopyText(cred.usuario_login, 'Usuario', cred.id, false)}
-                              title="Copiar usuario"
-                              className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 rounded-md text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer inline-flex items-center justify-center shrink-0"
-                            >
-                              {copiedId === `${cred.id}-Usuario` ? (
-                                <Check className="w-3.5 h-3.5 text-emerald-500" />
-                              ) : (
-                                <Copy className="w-3.5 h-3.5" />
-                              )}
-                            </button>
-                          </div>
-                        </div>
+                      {(cred.usuario_login || cred.password_secret || cred.has_password_secret) && (
+                        <div className="bg-slate-50 dark:bg-[#1A1E29] rounded-xl p-3 border border-slate-200/80 dark:border-white/[0.08] space-y-2 mb-3 font-mono text-xs">
+                          {cred.usuario_login && (
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-slate-500 dark:text-slate-400 text-[11px] shrink-0">Usuario:</span>
+                              <div className="flex items-center gap-1 justify-end min-w-0">
+                                <span className="text-slate-800 dark:text-slate-200 font-semibold truncate select-all">
+                                  {cred.usuario_login}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => onCopyText(cred.usuario_login, 'Usuario', cred.id, false)}
+                                  title="Copiar usuario"
+                                  className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 rounded-md text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer inline-flex items-center justify-center shrink-0"
+                                >
+                                  {copiedId === `${cred.id}-Usuario` ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          )}
 
-                        <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200/70 dark:border-white/[0.06]">
-                          <span className="text-slate-500 dark:text-slate-400 text-[11px] shrink-0">Contraseña:</span>
-                          <div className="flex items-center gap-1 justify-end min-w-0">
-                            <span
-                              className={`font-semibold tracking-wider truncate ${
-                                isPwRevealed ? 'text-amber-600 dark:text-amber-300 select-all' : 'text-slate-400'
+                          {(cred.password_secret || cred.has_password_secret) && (
+                            <div
+                              className={`flex items-center justify-between gap-2 ${
+                                cred.usuario_login ? 'pt-1.5 border-t border-slate-200/70 dark:border-white/[0.06]' : ''
                               }`}
                             >
-                              {isPwRevealed ? cred.password_secret : '••••••••••••'}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => onToggleRevealCred(cred.id)}
-                              title={isPwRevealed ? 'Ocultar' : 'Ver por 10s'}
-                              className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 rounded-md text-slate-400 hover:text-amber-500 cursor-pointer inline-flex items-center justify-center shrink-0"
-                            >
-                              {isPwRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onCopyText(() => getCredPw(cred.id), 'Contraseña', cred.id, true)}
-                              title="Copiar contraseña"
-                              className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 rounded-md text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer inline-flex items-center justify-center shrink-0"
-                            >
-                              {copiedId === `${cred.id}-Contraseña` ? (
-                                <Check className="w-3.5 h-3.5 text-emerald-500" />
-                              ) : (
-                                <Copy className="w-3.5 h-3.5" />
-                              )}
-                            </button>
-                          </div>
+                              <span className="text-slate-500 dark:text-slate-400 text-[11px] shrink-0">Contraseña:</span>
+                              <div className="flex items-center gap-1 justify-end min-w-0">
+                                <span
+                                  className={`font-semibold tracking-wider truncate ${
+                                    isPwRevealed ? 'text-amber-600 dark:text-amber-300 select-all' : 'text-slate-400'
+                                  }`}
+                                >
+                                  {isPwRevealed ? cred.password_secret : '••••••••••••'}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => onToggleRevealCred(cred.id)}
+                                  title={isPwRevealed ? 'Ocultar' : 'Ver por 10s'}
+                                  className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 rounded-md text-slate-400 hover:text-amber-500 cursor-pointer inline-flex items-center justify-center shrink-0"
+                                >
+                                  {isPwRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onCopyText(() => getCredPw(cred.id), 'Contraseña', cred.id, true)}
+                                  title="Copiar contraseña"
+                                  className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 rounded-md text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer inline-flex items-center justify-center shrink-0"
+                                >
+                                  {copiedId === `${cred.id}-Contraseña` ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          )}
                         </div>
-                      </div>
+                      )}
 
                       {cred.notas && (
                         <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#1A1E29] border border-slate-200/70 dark:border-white/[0.06] text-[11px] text-slate-600 dark:text-slate-400 mb-3">
@@ -562,7 +604,7 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
                     </div>
 
                     <div className="pt-3 border-t border-slate-100 dark:border-white/[0.06] flex items-center justify-between gap-2 text-xs">
-                      {isAdminOrLeader && (
+                      {canManagePerms && (
                         <button
                           type="button"
                           onClick={() => handleOpenPermModal(cred)}
@@ -584,7 +626,7 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
                             <Edit2 className="w-3.5 h-3.5" />
                           </button>
                         )}
-                        {isAdminOrLeader && (
+                        {canDelete && (
                           <button
                             type="button"
                             onClick={() => handleDeleteCred(cred.id)}
@@ -632,97 +674,35 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
             </div>
 
             <form onSubmit={handleSaveCredential} className="space-y-3.5 text-xs sm:text-sm">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Empresa *</label>
-                  <select
-                    required
-                    value={credFormData.empresa_id}
-                    onChange={(e) => {
-                      const newEmpId = Number(e.target.value);
-                      const emp = empresas.find((x) => x.id === newEmpId);
-                      setCredFormData({
-                        ...credFormData,
-                        empresa_id: newEmpId,
-                        marca_id: emp?.marcas && emp.marcas.length > 0 ? emp.marcas[0].id : 0,
-                      });
-                    }}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  >
-                    {empresas.map((emp) => (
-                      <option key={emp.id} value={emp.id}>
-                        {emp.nombre}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Marca / Sede</label>
-                  <select
-                    value={credFormData.marca_id}
-                    onChange={(e) => setCredFormData({ ...credFormData, marca_id: Number(e.target.value) })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  >
-                    <option value={0}>General (Sin marca específica)</option>
-                    {credFormSelectedEmpresaMarcas.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.nombre}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Plataforma *</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="ej. Zimbra Admin, Synology Root"
-                    value={credFormData.plataforma}
-                    onChange={(e) => setCredFormData({ ...credFormData, plataforma: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Tipo de Servicio</label>
-                  <select
-                    value={credFormData.tipo_servicio}
-                    onChange={(e) => setCredFormData({ ...credFormData, tipo_servicio: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  >
-                    {TIPO_SERVICIOS_PRESET.filter((t) => t !== 'Todos').map((s) => (
-                      <option key={s} value={s}>
-                        {s}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
               <div>
-                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">URL / Consola</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Plataforma / Nombre *
+                </label>
                 <input
                   type="text"
-                  placeholder="ej. https://mail.marketingalterno.pe:7071"
-                  value={credFormData.url_acceso}
-                  onChange={(e) => setCredFormData({ ...credFormData, url_acceso: e.target.value })}
+                  required
+                  list="cred-plat-options"
+                  placeholder="ej. Synology NAS, Cloudflare, Zimbra Admin, API Key..."
+                  value={credFormData.plataforma}
+                  onChange={(e) => setCredFormData({ ...credFormData, plataforma: e.target.value })}
                   className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  autoFocus={!editingCred}
                 />
+                <datalist id="cred-plat-options">
+                  {plataformasCatalog.map((p) => (
+                    <option key={p.id} value={p.nombre} />
+                  ))}
+                </datalist>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Usuario / Login Master *
+                    Usuario / Login <span className="text-[10px] font-normal text-slate-400">(opcional)</span>
                   </label>
                   <input
                     type="text"
-                    required
-                    placeholder="ej. admin@marketingalterno.pe"
+                    placeholder="ej. admin@empresa.pe"
                     value={credFormData.usuario_login}
                     onChange={(e) => setCredFormData({ ...credFormData, usuario_login: e.target.value })}
                     className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 font-mono text-xs"
@@ -731,7 +711,9 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
 
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="font-medium text-slate-700 dark:text-slate-300">Contraseña Secreta *</label>
+                    <label className="font-medium text-slate-700 dark:text-slate-300">
+                      Contraseña / Token <span className="text-[10px] font-normal text-slate-400">(opcional)</span>
+                    </label>
                     <button
                       type="button"
                       onClick={() => {
@@ -747,8 +729,7 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
                   </div>
                   <input
                     type="text"
-                    required={!editingCred}
-                    placeholder={editingCred ? 'Dejar vacío para conservar la contraseña actual' : 'Contraseña'}
+                    placeholder={editingCred ? 'Vacío = conservar clave actual' : 'Clave o token secreto'}
                     value={credFormData.password_secret || ''}
                     onChange={(e) => setCredFormData({ ...credFormData, password_secret: e.target.value })}
                     className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 font-mono text-xs"
@@ -757,31 +738,154 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Nivel de Cuenta</label>
-                <select
-                  value={credFormData.tipo_cuenta}
-                  onChange={(e) => setCredFormData({ ...credFormData, tipo_cuenta: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                >
-                  <option value="operativa">Operativa</option>
-                  <option value="admin">Administrador</option>
-                  <option value="master">Master / Root</option>
-                  <option value="consulta">Solo Lectura</option>
-                </select>
-              </div>
-
-              <div>
                 <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Notas de Recuperación
+                  URL / Consola <span className="text-[10px] font-normal text-slate-400">(opcional)</span>
                 </label>
-                <textarea
-                  rows={2}
-                  placeholder="ej. Claves de respaldo, puerto, etc."
-                  value={credFormData.notas}
-                  onChange={(e) => setCredFormData({ ...credFormData, notas: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 text-xs"
+                <input
+                  type="text"
+                  placeholder="ej. https://mail.empresa.pe:7071"
+                  value={credFormData.url_acceso}
+                  onChange={(e) => setCredFormData({ ...credFormData, url_acceso: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
                 />
               </div>
+
+              {(() => {
+                const extraCount = [
+                  credFormData.marca_id ? String(credFormData.marca_id) : '',
+                  credFormData.tipo_servicio !== 'General' ? credFormData.tipo_servicio : '',
+                  credFormData.tipo_cuenta !== 'operativa' ? credFormData.tipo_cuenta : '',
+                  credFormData.notas,
+                ].filter((v) => Boolean(String(v || '').trim())).length;
+
+                return (
+                  <div className="border border-slate-200/80 dark:border-white/[0.08] rounded-xl overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowCredAdvancedFields((v) => !v)}
+                      className="w-full flex items-center justify-between px-3 py-2 bg-slate-50/80 dark:bg-[#1A1E29] text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.05] transition-colors cursor-pointer"
+                    >
+                      <span>
+                        Organización y detalles (opcional)
+                        {extraCount > 0 ? ` · ${extraCount} con datos` : ''}
+                      </span>
+                      {showCredAdvancedFields ? (
+                        <ChevronUp className="w-4 h-4 text-slate-400" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4 text-slate-400" />
+                      )}
+                    </button>
+
+                    {showCredAdvancedFields && (
+                      <div className="p-3 space-y-3 bg-white dark:bg-[#161922]">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <div className="flex items-center justify-between mb-1">
+                              <label className="font-medium text-slate-700 dark:text-slate-300">Empresa</label>
+                              {isAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenCatalogModal('empresas')}
+                                  className="text-sky-600 dark:text-sky-400 hover:underline text-[11px] font-semibold cursor-pointer"
+                                >
+                                  + Gestionar
+                                </button>
+                              )}
+                            </div>
+                            <select
+                              value={credFormData.empresa_id}
+                              onChange={(e) => {
+                                const newEmpId = Number(e.target.value);
+                                const emp = empresas.find((x) => x.id === newEmpId);
+                                setCredFormData({
+                                  ...credFormData,
+                                  empresa_id: newEmpId,
+                                  marca_id: emp?.marcas && emp.marcas.length > 0 ? emp.marcas[0].id : 0,
+                                });
+                              }}
+                              className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                            >
+                              {empresas.length === 0 ? (
+                                <option value={0}>General (automática)</option>
+                              ) : (
+                                empresas.map((emp) => (
+                                  <option key={emp.id} value={emp.id}>
+                                    {emp.nombre}
+                                  </option>
+                                ))
+                              )}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Marca / Sede</label>
+                            <select
+                              value={credFormData.marca_id}
+                              onChange={(e) => setCredFormData({ ...credFormData, marca_id: Number(e.target.value) })}
+                              className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                            >
+                              <option value={0}>General (Sin marca específica)</option>
+                              {credFormSelectedEmpresaMarcas.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.nombre}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                              Tipo de Servicio
+                            </label>
+                            <select
+                              value={credFormData.tipo_servicio}
+                              onChange={(e) => setCredFormData({ ...credFormData, tipo_servicio: e.target.value })}
+                              className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                            >
+                              {TIPO_SERVICIOS_PRESET.filter((t) => t !== 'Todos').map((s) => (
+                                <option key={s} value={s}>
+                                  {s}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                              Nivel de Cuenta
+                            </label>
+                            <select
+                              value={credFormData.tipo_cuenta}
+                              onChange={(e) => setCredFormData({ ...credFormData, tipo_cuenta: e.target.value })}
+                              className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                            >
+                              <option value="operativa">Operativa</option>
+                              <option value="admin">Administrador</option>
+                              <option value="master">Master / Root</option>
+                              <option value="consulta">Solo Lectura</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                            Notas de Recuperación
+                          </label>
+                          <textarea
+                            rows={2}
+                            placeholder="ej. Claves de respaldo, puerto, etc."
+                            value={credFormData.notas}
+                            onChange={(e) => setCredFormData({ ...credFormData, notas: e.target.value })}
+                            className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 text-xs"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="pt-3 flex items-center justify-end gap-2 border-t border-slate-200/80 dark:border-white/[0.08]">
                 <button

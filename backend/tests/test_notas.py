@@ -351,3 +351,186 @@ def test_quick_note_linked_on_activity_create_edit_and_bitacora_sync(client, mak
     acts_saved = r_bit.json['bitacora']['actividades']
     target_act = next(a for a in acts_saved if a['id'] == act_id)
     assert [n['id'] for n in target_act['notas_vinculadas']] == [n2_id]
+
+
+def test_convert_pending_zero_min_activity_to_note_stops_rollover_and_roundtrips(client, make_user):
+    u = make_user()
+    hoy_dt = datetime.strptime(get_peru_today_str(), '%Y-%m-%d')
+    ayer = (hoy_dt - timedelta(days=1)).strftime('%Y-%m-%d')
+    hoy = hoy_dt.strftime('%Y-%m-%d')
+    manana = (hoy_dt + timedelta(days=1)).strftime('%Y-%m-%d')
+
+    # 1. Crear actividad 'pendiente' (0 min) ayer con evidencia y comentario
+    r_ayer = client.post('/api/actividades', json={
+        'fecha': ayer,
+        'user_id': u['user']['id'],
+        'colaborador': u['user']['full_name'],
+        'hora_inicio': '',
+        'duracion_min': 0,
+        'tipo_trabajo': 'Desarrollo',
+        'descripcion': '<p>Migrar webhook de facturación electrónica</p>',
+        'para_cliente': 'Cliente Alfa',
+        'estado': 'pendiente',
+        'comentarios': 'Esperando credenciales del proveedor',
+        'evidencias': [{'nombre': 'spec.pdf', 'url': '/uploads/spec.pdf'}],
+    }, headers=u['h'])
+    assert r_ayer.status_code in (200, 201)
+
+    # 2. Rollover a hoy
+    conn = get_db()
+    rolled_today = rollover_user_open_tasks(conn.cursor(), u['user']['id'], u['user']['full_name'], hoy, f"{hoy} 08:30:00")
+    conn.commit()
+    assert rolled_today == 1
+
+    r_hoy = client.get(f'/api/bitacoras?fecha={hoy}', headers=u['h'])
+    assert r_hoy.status_code == 200
+    acts_hoy = r_hoy.json[0]['actividades']
+    assert len(acts_hoy) == 1
+    act_hoy_id = acts_hoy[0]['id']
+
+    # 3. Convertir actividad de hoy a Nota
+    r_conv = client.post(
+        f'/api/actividades/{act_hoy_id}/convertir-a-nota',
+        json={'visibilidad': 'personal'},
+        headers=u['h'],
+    )
+    assert r_conv.status_code == 201
+    assert r_conv.json['accion_aplicada'] == 'retirada'
+    assert r_conv.json['bitacora_actividades'] == []
+    nota = r_conv.json['nota']
+    assert nota['estado_operativo'] == 'activa'
+    assert nota['para_cliente'] == 'Cliente Alfa'
+    assert 'por-iniciar' in nota['etiquetas']
+    assert len(nota['evidencias']) == 1
+
+    # 4. Rollover para mañana NO debe resurgir ni la copia de ayer ni la de hoy
+    rolled_tomorrow = rollover_user_open_tasks(
+        conn.cursor(), u['user']['id'], u['user']['full_name'], manana, f"{manana} 08:30:00"
+    )
+    conn.commit()
+    assert rolled_tomorrow == 0
+
+    # 5. Convertir esa Nota de vuelta a actividad (sin duplicar título y heredando evidencia)
+    r_back = client.post(
+        f"/api/notas/{nota['id']}/convertir",
+        json={
+            'fecha': manana,
+            'estado': 'en_proceso',
+            'hora_inicio': '10:00',
+            'duracion_min': 45,
+        },
+        headers=u['h'],
+    )
+    assert r_back.status_code == 201
+    created_act = r_back.json['actividad']
+    assert created_act['estado'] == 'en_proceso'
+    assert created_act['duracion_min'] == 45
+    assert len(created_act['evidencias']) == 1
+    assert any(n['id'] == nota['id'] for n in created_act['notas_vinculadas'])
+
+
+def test_convert_worked_activity_to_note_preserves_hours_and_pauses_rollover(client, make_user):
+    from helpers import check_and_notify_stagnant_activities
+
+    u = make_user()
+    hoy_dt = datetime.strptime(get_peru_today_str(), '%Y-%m-%d')
+    hace_10_dias = (hoy_dt - timedelta(days=10)).strftime('%Y-%m-%d')
+    manana = (hoy_dt + timedelta(days=1)).strftime('%Y-%m-%d')
+
+    # Crear actividad antigua con 60 min trabajados
+    r_act = client.post('/api/actividades', json={
+        'fecha': hace_10_dias,
+        'user_id': u['user']['id'],
+        'colaborador': u['user']['full_name'],
+        'hora_inicio': '09:00',
+        'duracion_min': 60,
+        'tipo_trabajo': 'Desarrollo',
+        'descripcion': 'Optimizar consultas SQL de reportes',
+        'para_cliente': 'Interno',
+        'estado': 'en_proceso',
+        'comentarios': 'Esperando credenciales del proveedor',
+    }, headers=u['h'])
+    assert r_act.status_code in (200, 201)
+    act_id = r_act.json['actividad']['id']
+
+    # Simular antigüedad de 10 días para comprobar que estaba estancada y luego deja de estarlo
+    conn = get_db()
+    old_ts = f"{hace_10_dias} 10:00:00"
+    conn.execute("UPDATE actividades SET created_at = ?, updated_at = ? WHERE id = ?", (old_ts, old_ts, act_id))
+    conn.commit()
+
+    # Intentar convertir enviando explícitamente accion_actividad='retirar' -> backend debe forzar 'pausar'
+    r_conv = client.post(
+        f'/api/actividades/{act_id}/convertir-a-nota',
+        json={'accion_actividad': 'retirar', 'titulo': 'Optimizar SQL reportes'},
+        headers=u['h'],
+    )
+    assert r_conv.status_code == 201
+    assert r_conv.json['accion_aplicada'] == 'pausada'
+    assert 'Esperando credenciales del proveedor' in r_conv.json['nota']['contenido_plano']
+    assert r_conv.json['tiempo_total_min'] == 60
+    assert len(r_conv.json['bitacora_actividades']) == 1
+    paused_act = r_conv.json['bitacora_actividades'][0]
+    assert paused_act['rollover_dismissed'] is True
+    assert paused_act['is_stagnant'] is False
+    assert any(n['id'] == r_conv.json['nota']['id'] for n in paused_act['notas_vinculadas'])
+
+    # Rollover para mañana debe retornar 0
+    rolled = rollover_user_open_tasks(
+        conn.cursor(), u['user']['id'], u['user']['full_name'], manana, f"{manana} 08:30:00"
+    )
+    conn.commit()
+    assert rolled == 0
+
+    # No debe disparar alerta de estancada
+    stagnant_res = check_and_notify_stagnant_activities(user_id=u['user']['id'], cursor=conn.cursor(), conn=conn)
+    assert all(item['id'] != act_id for item in stagnant_res['stagnant_activities'])
+
+
+def test_convert_activity_to_note_rbac_and_team_visibility(client, admin, make_user):
+    lider = make_user(role='lider')
+    r_team = client.post('/api/admin/teams', json={
+        'nombre': 'Equipo Conversion Notas',
+        'lider_id': lider['user']['id'],
+    }, headers=admin['h'])
+    assert r_team.status_code in (200, 201)
+    team_id = r_team.json.get('team_id') or r_team.json.get('id')
+
+    analista = make_user(role='analista', team_id=team_id)
+    otro_analista = make_user(role='analista', team_id=team_id)
+    hoy = get_peru_today_str()
+
+    r_act = client.post('/api/actividades', json={
+        'fecha': hoy,
+        'user_id': analista['user']['id'],
+        'colaborador': analista['user']['full_name'],
+        'hora_inicio': '',
+        'duracion_min': 0,
+        'tipo_trabajo': 'Soporte',
+        'descripcion': 'Revisar permisos VPN pendientes',
+        'estado': 'pendiente',
+    }, headers=analista['h'])
+    assert r_act.status_code in (200, 201)
+    act_id = r_act.json['actividad']['id']
+
+    # Otro analista del equipo no puede mover una actividad ajena
+    r_forbidden = client.post(
+        f'/api/actividades/{act_id}/convertir-a-nota',
+        json={'visibilidad': 'equipo'},
+        headers=otro_analista['h'],
+    )
+    assert r_forbidden.status_code == 403
+
+    # El dueño sí puede convertirla con visibilidad='equipo' y el líder puede leerla
+    r_ok = client.post(
+        f'/api/actividades/{act_id}/convertir-a-nota',
+        json={'visibilidad': 'equipo'},
+        headers=analista['h'],
+    )
+    assert r_ok.status_code == 201
+    nota_id = r_ok.json['nota']['id']
+    assert r_ok.json['nota']['visibilidad'] == 'equipo'
+
+    r_leader_read = client.get(f'/api/notas/{nota_id}', headers=lider['h'])
+    assert r_leader_read.status_code == 200
+    assert r_leader_read.json['id'] == nota_id

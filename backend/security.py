@@ -342,7 +342,7 @@ def user_can_review_owner(user, owner_id):
     return bool(row)
 
 
-_ACT_RE = re.compile(r'^/api/actividades/(\d+)(?:/estado|/eliminar)?$')
+_ACT_RE = re.compile(r'^/api/actividades/(\d+)(?:/estado|/eliminar|/convertir-a-nota)?$')
 _TRASH_RE = re.compile(r'^/api/papelera/(?:restaurar|eliminar)/(\d+)$')
 _BIT_RE = re.compile(r'^/api/bitacoras/(\d+)(?:/header)?$')
 
