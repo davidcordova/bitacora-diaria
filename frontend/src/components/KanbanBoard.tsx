@@ -219,9 +219,9 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     .filter(({ act }) => {
       const matchSearch =
         searchTerm === '' ||
-        act.descripcion.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        (act.para_cliente && act.para_cliente.toLowerCase().includes(searchTerm.toLowerCase())) ||
-        (act.tipo_trabajo && act.tipo_trabajo.toLowerCase().includes(searchTerm.toLowerCase()));
+        (act.descripcion || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+        (act.para_cliente || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+        (act.tipo_trabajo || '').toLowerCase().includes(searchTerm.toLowerCase());
 
       const matchTipo = filterTipo === '' || act.tipo_trabajo === filterTipo;
       return matchSearch && matchTipo;

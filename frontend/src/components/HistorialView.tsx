@@ -37,7 +37,7 @@ interface HistorialViewProps {
   users?: User[];
   currentUser?: User | null;
   onLoadBitacora: (bitacora: Bitacora) => void;
-  onDeleteBitacora: (id: number) => void;
+  onDeleteBitacora: (id: number) => Promise<boolean> | void;
 }
 
 export const HistorialView: React.FC<HistorialViewProps> = ({
@@ -80,28 +80,38 @@ export const HistorialView: React.FC<HistorialViewProps> = ({
   const todayStr = useMemo(() => getTodayLocalDateStr(), []);
   const yesterdayStr = useMemo(() => getYesterdayLocalDateStr(), []);
 
-  // Sincronizar si el prop externo 'historial' cambia (respetando eliminaciones)
+  // Sincronizar actualizaciones de bitácoras desde el prop externo sin borrar registros paginados del servidor
   useEffect(() => {
-    if (!historial) return;
+    if (!historial || historial.length === 0) return;
     setLiveHistorial((prev) => {
-      const prevById = new Map<number, Bitacora>();
+      if (prev.length === 0) {
+        return [...historial].sort((a, b) =>
+          b.fecha > a.fecha ? 1 : b.fecha < a.fecha ? -1 : (b.id || 0) - (a.id || 0)
+        );
+      }
+      const nextById = new Map<number, Bitacora>();
       prev.forEach((b) => {
-        if (b.id !== undefined) prevById.set(b.id, b);
+        if (b.id !== undefined) nextById.set(b.id, b);
       });
-      // Fuente de verdad: la lista actual en `historial`; solo conservamos detalle ya hidratado (!is_summary)
-      // para los registros que todavía existen en `historial`, evitando resucitar bitácoras eliminadas.
-      const next = historial.map((b) => {
-        if (b.id !== undefined && b.is_summary) {
-          const cached = prevById.get(b.id);
-          if (cached && !cached.is_summary) return cached;
-        }
-        return b;
+      historial.forEach((b) => {
+        if (b.id === undefined) return;
+        const cached = nextById.get(b.id);
+        if (cached && !cached.is_summary && b.is_summary) return;
+        nextById.set(b.id, b);
       });
-      return next.sort((a, b) =>
+      return Array.from(nextById.values()).sort((a, b) =>
         b.fecha > a.fecha ? 1 : b.fecha < a.fecha ? -1 : (b.id || 0) - (a.id || 0)
       );
     });
   }, [historial]);
+
+  const handleDeleteRow = async (id: number) => {
+    const res = await onDeleteBitacora(id);
+    if (res !== false) {
+      setLiveHistorial((prev) => prev.filter((b) => b.id !== id));
+      setServerTotal((prev) => Math.max(0, prev - 1));
+    }
+  };
 
   // Carga paginada ligera desde el servidor (summary=1) en montaje y al cambiar filtros
   const fetchFromServer = async (fecha?: string, colab?: string) => {
@@ -273,10 +283,10 @@ export const HistorialView: React.FC<HistorialViewProps> = ({
       // Filter by search term
       if (searchTerm) {
         const term = searchTerm.toLowerCase();
-        const matchesColab = b.colaborador.toLowerCase().includes(term);
-        const matchesFecha = b.fecha.includes(term);
-        const matchesArea = b.area.toLowerCase().includes(term);
-        const matchesAct = b.actividades.some((a) => stripHtml(a.descripcion).toLowerCase().includes(term));
+        const matchesColab = (b.colaborador || '').toLowerCase().includes(term);
+        const matchesFecha = (b.fecha || '').includes(term);
+        const matchesArea = (b.area || '').toLowerCase().includes(term);
+        const matchesAct = (b.actividades || []).some((a) => stripHtml(a.descripcion || '').toLowerCase().includes(term));
         if (!matchesColab && !matchesFecha && !matchesArea && !matchesAct) {
           return false;
         }
@@ -713,7 +723,7 @@ export const HistorialView: React.FC<HistorialViewProps> = ({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            onDeleteBitacora(item.id as number);
+                            void handleDeleteRow(item.id as number);
                           }}
                           title="Eliminar registro"
                           className="p-2 text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-full transition-colors cursor-pointer"
@@ -791,7 +801,7 @@ export const HistorialView: React.FC<HistorialViewProps> = ({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              onDeleteBitacora(item.id as number);
+                              void handleDeleteRow(item.id as number);
                             }}
                             className="p-2 min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-xl cursor-pointer transition-colors"
                           >
@@ -937,7 +947,7 @@ export const HistorialView: React.FC<HistorialViewProps> = ({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onDeleteBitacora(item.id as number);
+                        void handleDeleteRow(item.id as number);
                       }}
                       title="Eliminar registro"
                       className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg transition-colors cursor-pointer"

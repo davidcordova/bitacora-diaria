@@ -107,14 +107,39 @@ def admin_user_detail(user_id):
         email = data.get('email')
         phone = data.get('phone')
         role = data.get('role')
-        team_id = data.get('team_id')
-        is_active = data.get('is_active', 1)
         password = data.get('password')
 
-        current_u = cursor.execute("SELECT id, username FROM users WHERE id = ?", (user_id,)).fetchone()
+        current_u = cursor.execute(
+            "SELECT id, username, role, team_id, is_active FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
         if not current_u:
             conn.close()
             return jsonify({"error": "Usuario no encontrado"}), 404
+
+        if 'team_id' in data:
+            raw_tid = data.get('team_id')
+            team_id = int(raw_tid) if raw_tid is not None and str(raw_tid).strip().isdigit() and int(raw_tid) > 0 else None
+        else:
+            team_id = current_u['team_id']
+
+        is_active = (1 if data.get('is_active') else 0) if 'is_active' in data else int(current_u['is_active'] or 0)
+        is_root_admin = (int(current_u['id']) == 1 or current_u['username'] == 'admin')
+        if is_root_admin:
+            if not is_active:
+                conn.close()
+                return jsonify({"error": "No se puede desactivar al Administrador Principal"}), 400
+            if role is not None and role != 'admin':
+                conn.close()
+                return jsonify({"error": "No se puede cambiar el rol del Administrador Principal"}), 400
+        elif current_u['role'] == 'admin' and ((role is not None and role != 'admin') or not is_active):
+            other_admins = cursor.execute(
+                "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
+                (user_id,),
+            ).fetchone()[0]
+            if other_admins == 0:
+                conn.close()
+                return jsonify({"error": "Debe permanecer al menos un administrador activo en el sistema"}), 400
 
         target_username = current_u['username']
         if raw_username and raw_username != current_u['username'].lower():
@@ -201,20 +226,24 @@ def admin_user_detail(user_id):
                 cursor.execute("UPDATE notas SET updated_by_user_id = NULL WHERE updated_by_user_id = ?", (user_id,))
                 cursor.execute("UPDATE nota_actividad_vinculos SET created_by = NULL WHERE created_by = ?", (user_id,))
                 cursor.execute("DELETE FROM notas WHERE user_id = ?", (user_id,))
-                cursor.execute("DELETE FROM user_delegations WHERE target_user_id = ? OR delegate_user_id = ? OR assigned_by = ?", (user_id, user_id, user_id))
-                cursor.execute("DELETE FROM it_credential_permissions WHERE user_id = ? OR assigned_by = ?", (user_id, user_id))
                 cursor.execute("DELETE FROM it_credential_audit WHERE user_id = ?", (user_id,))
                 cursor.execute("DELETE FROM quick_links WHERE user_id = ?", (user_id,))
                 cursor.execute("DELETE FROM buzon_votos WHERE user_id = ?", (user_id,))
                 cursor.execute("UPDATE buzon_sugerencias SET user_id = NULL WHERE user_id = ?", (user_id,))
-                # Reasignar autoría de activos corporativos de bóveda al administrador principal
+                # Reasignar autoría y otorgamiento de permisos/delegaciones al administrador principal
                 admin_row = cursor.execute("SELECT id FROM users WHERE role = 'admin' AND id != ? ORDER BY id ASC LIMIT 1", (user_id,)).fetchone()
                 fallback_admin_id = admin_row['id'] if admin_row else None
                 if fallback_admin_id:
+                    cursor.execute("UPDATE user_delegations SET assigned_by = ? WHERE assigned_by = ?", (fallback_admin_id, user_id))
+                    cursor.execute("DELETE FROM user_delegations WHERE target_user_id = ? OR delegate_user_id = ?", (user_id, user_id))
+                    cursor.execute("UPDATE it_credential_permissions SET assigned_by = ? WHERE assigned_by = ?", (fallback_admin_id, user_id))
+                    cursor.execute("DELETE FROM it_credential_permissions WHERE user_id = ?", (user_id,))
                     cursor.execute("UPDATE it_credentials SET created_by = ? WHERE created_by = ?", (fallback_admin_id, user_id))
                     cursor.execute("UPDATE it_platform_users SET created_by = ? WHERE created_by = ?", (fallback_admin_id, user_id))
                     cursor.execute("UPDATE it_platform_users SET updated_by = ? WHERE updated_by = ?", (fallback_admin_id, user_id))
                 else:
+                    cursor.execute("DELETE FROM user_delegations WHERE target_user_id = ? OR delegate_user_id = ? OR assigned_by = ?", (user_id, user_id, user_id))
+                    cursor.execute("DELETE FROM it_credential_permissions WHERE user_id = ? OR assigned_by = ?", (user_id, user_id))
                     cursor.execute("DELETE FROM it_credentials WHERE created_by = ?", (user_id,))
                     cursor.execute("DELETE FROM it_platform_users WHERE created_by = ?", (user_id,))
 
@@ -335,8 +364,18 @@ def admin_team_detail(team_id):
         data = request.get_json() or {}
         nombre = data.get('nombre')
         descripcion = data.get('descripcion')
-        lider_id = data.get('lider_id')
         member_ids = data.get('member_ids')
+
+        team_row = cursor.execute("SELECT id, lider_id FROM teams WHERE id = ?", (team_id,)).fetchone()
+        if not team_row:
+            conn.close()
+            return jsonify({"error": "Equipo no encontrado"}), 404
+
+        if 'lider_id' in data:
+            raw_lid = data.get('lider_id')
+            lider_id = int(raw_lid) if raw_lid is not None and str(raw_lid).strip().isdigit() and int(raw_lid) > 0 else None
+        else:
+            lider_id = team_row['lider_id']
 
         cursor.execute('''
             UPDATE teams SET
@@ -347,10 +386,6 @@ def admin_team_detail(team_id):
         ''', (nombre, descripcion, lider_id, team_id))
 
         effective_lider_id = lider_id
-        if effective_lider_id is None:
-            team_row = cursor.execute("SELECT lider_id FROM teams WHERE id = ?", (team_id,)).fetchone()
-            if team_row:
-                effective_lider_id = team_row['lider_id']
 
         if effective_lider_id:
             cursor.execute('''

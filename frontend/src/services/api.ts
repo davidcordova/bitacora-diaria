@@ -329,7 +329,11 @@ export const api = {
     const res = await authFetch(`${API_BASE}/admin/teams/${teamId}`, {
       method: 'DELETE',
     });
-    return res.ok;
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: 'Error al eliminar equipo' }));
+      throw new Error(err.error || 'Error al eliminar equipo');
+    }
+    return true;
   },
 
   // ================= BITACORAS =================
@@ -389,8 +393,12 @@ export const api = {
     } catch (e) {
       console.warn('API getBitacorasPaginated error', e);
     }
-    const local = localStorage.getItem('bitacoras_history');
-    const fallback: Bitacora[] = local ? JSON.parse(local) : [];
+    const localList = safeParseJson<Bitacora[]>(localStorage.getItem('bitacoras_history'), []);
+    const fallback = localList.filter((b) => {
+      if (opts?.fecha && b.fecha !== opts.fecha) return false;
+      if (opts?.userId && b.user_id && b.user_id !== opts.userId) return false;
+      return true;
+    });
     return { items: fallback, total: fallback.length, hasMore: false };
   },
 
@@ -661,13 +669,12 @@ export const api = {
   },
 
   async deleteBitacora(id: number): Promise<boolean> {
-    try {
-      const res = await authFetch(`${API_BASE}/bitacoras/${id}`, { method: 'DELETE' });
-      return res.ok;
-    } catch (e) {
-      console.warn('API delete error', e);
-      return false;
+    const res = await authFetch(`${API_BASE}/bitacoras/${id}`, { method: 'DELETE' });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: 'No se pudo eliminar la bitácora' }));
+      throw new Error(err.error || 'No se pudo eliminar la bitácora');
     }
+    return true;
   },
 
   // ================= DASHBOARD =================

@@ -11,8 +11,12 @@ Soporta:
 """
 
 import re
+import time
+import hmac
 import html
 import json
+import sqlite3
+import threading
 import base64
 import hashlib
 import secrets
@@ -1167,7 +1171,10 @@ def _tool_listar_colaboradores_y_equipos(args):
 
 def _tool_registrar_actividad_bitacora(args):
     actor = getattr(g, 'current_user', None) or {}
-    if actor.get('is_mcp') and actor.get('mcp_mode') != 'read_write':
+    cfg = get_or_init_mcp_settings()
+    if not cfg.get('enabled'):
+        raise PermissionError('El servidor MCP está deshabilitado por el administrador.')
+    if actor.get('mcp_mode') != 'read_write' or cfg.get('access_mode') != 'read_write':
         raise PermissionError(
             'El servidor MCP está en modo Solo Lectura (read_only). '
             'Habilita el modo "Lectura y Escritura" en Gestión → Configuración → Servidor MCP para permitir el registro de actividades por IA.'
@@ -1222,26 +1229,40 @@ def _tool_registrar_actividad_bitacora(args):
         if bit_row:
             bitacora_id = bit_row['id']
         else:
-            cursor.execute(
-                '''
-                INSERT INTO bitacoras (user_id, fecha, hora_inicio, colaborador, area, estado, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, 'en_progreso', ?, ?)
-                ''',
-                (uid, fecha, hora_inicio, colab_name, area_name, now_str, now_str),
-            )
-            bitacora_id = cursor.lastrowid
+            try:
+                cursor.execute(
+                    '''
+                    INSERT INTO bitacoras (user_id, fecha, hora_inicio, colaborador, area, estado, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'generada', ?, ?)
+                    ''',
+                    (uid, fecha, hora_inicio, colab_name, area_name, now_str, now_str),
+                )
+                bitacora_id = cursor.lastrowid
+            except sqlite3.IntegrityError:
+                bit_row = cursor.execute(
+                    'SELECT id FROM bitacoras WHERE user_id = ? AND fecha = ? LIMIT 1',
+                    (uid, fecha),
+                ).fetchone()
+                if not bit_row:
+                    raise
+                bitacora_id = bit_row['id']
 
         hora_fin = calculate_hora_fin(hora_inicio, duracion_min, fecha) if hora_inicio else ''
+        next_orden = cursor.execute(
+            'SELECT COALESCE(MAX(orden), -1) + 1 FROM actividades WHERE bitacora_id = ? AND (is_deleted IS NULL OR is_deleted = 0)',
+            (bitacora_id,),
+        ).fetchone()[0]
         cursor.execute(
             '''
             INSERT INTO actividades (
-                bitacora_id, hora_inicio, hora_fin, duracion_min, tipo_trabajo, descripcion,
+                bitacora_id, orden, hora_inicio, hora_fin, duracion_min, tipo_trabajo, descripcion,
                 para_cliente, estado, comentarios, created_by_user_id, updated_by_user_id,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''',
             (
                 bitacora_id,
+                next_orden,
                 hora_inicio,
                 hora_fin,
                 duracion_min,
@@ -1286,7 +1307,8 @@ def _tool_registrar_actividad_bitacora(args):
 def _mcp_note_visible(nota_row, actor):
     vis = nota_row['visibilidad'] or 'personal'
     if not actor or actor.get('is_mcp'):
-        return vis != 'personal'
+        # El agente MCP solo puede consultar notas corporativas de 'equipo' (jamás 'personal' ni 'compartida')
+        return vis == 'equipo'
     uid = int(actor['id'])
     if vis == 'personal':
         return int(nota_row['user_id']) == uid
@@ -1372,7 +1394,7 @@ def _tool_obtener_nota_contexto(args):
     conn = get_db()
     try:
         r = conn.execute(
-            "SELECT n.*, u.full_name AS autor FROM notas n LEFT JOIN users u ON n.user_id = u.id WHERE n.id = ?",
+            "SELECT n.*, u.full_name AS autor FROM notas n LEFT JOIN users u ON n.user_id = u.id WHERE n.id = ? AND (n.is_deleted IS NULL OR n.is_deleted = 0)",
             (int(nota_id),),
         ).fetchone()
         if not r:
@@ -1420,7 +1442,10 @@ def _tool_obtener_nota_contexto(args):
 
 def _tool_crear_nota(args):
     actor = getattr(g, 'current_user', None) or {}
-    if actor.get('is_mcp') and actor.get('mcp_mode') != 'read_write':
+    cfg = get_or_init_mcp_settings()
+    if not cfg.get('enabled'):
+        raise PermissionError('El servidor MCP está deshabilitado por el administrador.')
+    if actor.get('mcp_mode') != 'read_write' or cfg.get('access_mode') != 'read_write':
         raise PermissionError(
             'El servidor MCP está en modo Solo Lectura (read_only). Habilita read_write para crear notas por IA.'
         )
@@ -1470,7 +1495,10 @@ def _tool_crear_nota(args):
         nota_id = cursor.lastrowid
         act_id = args.get('actividad_id')
         if act_id and str(act_id).isdigit():
-            act_exists = cursor.execute("SELECT id FROM actividades WHERE id = ?", (int(act_id),)).fetchone()
+            act_exists = cursor.execute(
+                "SELECT id FROM actividades WHERE id = ? AND (is_deleted IS NULL OR is_deleted = 0)",
+                (int(act_id),),
+            ).fetchone()
             if act_exists:
                 cursor.execute(
                     "INSERT OR IGNORE INTO nota_actividad_vinculos (nota_id, actividad_id, tipo_relacion, created_by, created_at) VALUES (?, ?, 'contexto', ?, ?)",
@@ -1807,7 +1835,7 @@ def oauth_authorization_server_metadata(subpath=None):
 def _is_safe_oauth_redirect_uri(uri):
     """Solo permite esquemas HTTPS o loopback local para evitar open-redirect y javascript: XSS."""
     if not uri:
-        return True
+        return False
     try:
         parsed = urllib.parse.urlparse(uri)
         if parsed.scheme == 'https' and parsed.netloc:
@@ -1817,6 +1845,28 @@ def _is_safe_oauth_redirect_uri(uri):
         return False
     except Exception:
         return False
+
+
+_USED_OAUTH_CODES = {}
+_USED_OAUTH_CODES_LOCK = threading.Lock()
+
+
+def _is_oauth_code_used(jti):
+    if not jti:
+        return False
+    now = time.time()
+    with _USED_OAUTH_CODES_LOCK:
+        expired = [k for k, exp in _USED_OAUTH_CODES.items() if exp < now]
+        for k in expired:
+            _USED_OAUTH_CODES.pop(k, None)
+        return jti in _USED_OAUTH_CODES
+
+
+def _mark_oauth_code_used(jti):
+    if not jti:
+        return
+    with _USED_OAUTH_CODES_LOCK:
+        _USED_OAUTH_CODES[jti] = time.time() + 650
 
 
 @mcp_bp.route('/api/mcp/oauth/register', methods=['POST', 'OPTIONS'])
@@ -1839,8 +1889,10 @@ def oauth_dynamic_client_register():
 
 
 def _issue_oauth_code(payload):
+    enriched = dict(payload)
+    enriched['jti'] = secrets.token_urlsafe(12)
     s = URLSafeTimedSerializer(_get_secret_key(), salt=MCP_OAUTH_CODE_SALT)
-    return s.dumps(payload)
+    return s.dumps(enriched)
 
 
 def _load_oauth_code(code_str):
@@ -1853,6 +1905,17 @@ def _render_oauth_authorize_html(params, error_msg=None):
         f'<input type="hidden" name="{html.escape(str(k), quote=True)}" value="{html.escape(str(v or ""), quote=True)}" />'
         for k, v in params.items()
     )
+    redirect_uri_val = str(params.get('redirect_uri') or '').strip()
+    redirect_notice = ''
+    if redirect_uri_val:
+        parsed_r = urllib.parse.urlparse(redirect_uri_val)
+        host_label = html.escape(parsed_r.netloc or redirect_uri_val)
+        redirect_notice = (
+            f'<div style="background:#F8FAFC;border:1px solid #CBD5E1;color:#334155;padding:9px 12px;'
+            f'border-radius:10px;font-size:12px;margin-bottom:14px;">'
+            f'<strong>Destino de redirección:</strong> <code>{host_label}</code>'
+            f'</div>'
+        )
     err_block = (
         f'<div style="background:#FEE2E2;border:1px solid #FCA5A5;color:#991B1B;padding:10px 12px;border-radius:10px;font-size:13px;font-weight:600;margin-bottom:14px;">{html.escape(str(error_msg))}</div>'
         if error_msg
@@ -1960,6 +2023,7 @@ def _render_oauth_authorize_html(params, error_msg=None):
     <span class="badge">OAuth 2.0 • Model Context Protocol</span>
     <h1>Conectar Bitácora Digital con IA</h1>
     <p>Autoriza el acceso seguro al servidor MCP de <strong>Marketing Alterno Perú</strong> ingresando tus credenciales de Administrador o tu MCP API Key.</p>
+    {redirect_notice}
     {err_block}
     <form method="POST" action="/api/mcp/oauth/authorize">
       {hidden_inputs}
@@ -1999,6 +2063,10 @@ def oauth_authorize_endpoint():
 
     if oauth_params['redirect_uri'] and not _is_safe_oauth_redirect_uri(oauth_params['redirect_uri']):
         return jsonify({'error': 'invalid_request', 'error_description': 'Unsupported redirect_uri scheme'}), 400
+
+    cfg = get_or_init_mcp_settings()
+    if not cfg.get('enabled'):
+        return jsonify({'error': 'access_denied', 'error_description': 'MCP server is disabled'}), 403
 
     if request.method == 'GET':
         return _render_oauth_authorize_html(oauth_params), 200, {'Content-Type': 'text/html; charset=utf-8'}
@@ -2093,6 +2161,7 @@ def oauth_token_endpoint():
         except Exception:
             pass
 
+    used_code_jti = None
     if grant_type == 'authorization_code':
         code_str = (data.get('code') or '').strip()
         if not code_str:
@@ -2102,12 +2171,20 @@ def oauth_token_endpoint():
         except (BadSignature, SignatureExpired):
             return jsonify({'error': 'invalid_grant', 'error_description': 'Invalid or expired authorization code'}), 400
 
+        used_code_jti = code_data.get('jti')
+        if used_code_jti and _is_oauth_code_used(used_code_jti):
+            return jsonify({'error': 'invalid_grant', 'error_description': 'Authorization code already used'}), 400
+
+        req_client_id = (data.get('client_id') or '').strip()
+        if code_data.get('client_id') and req_client_id and req_client_id != code_data.get('client_id'):
+            return jsonify({'error': 'invalid_grant', 'error_description': 'client_id mismatch'}), 400
+
         # Verificar coincidencia de redirect_uri si fue registrado en el código
         req_redirect = (data.get('redirect_uri') or '').strip()
         if code_data.get('redirect_uri') and req_redirect and req_redirect != code_data.get('redirect_uri'):
             return jsonify({'error': 'invalid_grant', 'error_description': 'redirect_uri mismatch'}), 400
 
-        # Verificar PKCE obligatoriamente siempre que el cliente envió code_challenge en /authorize
+        # Verificar PKCE obligatoriamente si se envió code_challenge, o client_secret confidencial válido
         code_challenge = code_data.get('code_challenge') or ''
         code_verifier = (data.get('code_verifier') or '').strip()
         if code_challenge:
@@ -2121,6 +2198,13 @@ def oauth_token_endpoint():
                 computed = code_verifier
             if not secrets.compare_digest(computed, code_challenge):
                 return jsonify({'error': 'invalid_grant', 'error_description': 'PKCE verification failed'}), 400
+        else:
+            ok_sec, _ = verify_mcp_api_key(client_secret)
+            if not ok_sec:
+                return jsonify({'error': 'invalid_grant', 'error_description': 'PKCE code_challenge or valid client_secret is required'}), 400
+
+        if used_code_jti:
+            _mark_oauth_code_used(used_code_jti)
 
     elif grant_type == 'client_credentials':
         ok, _ = verify_mcp_api_key(client_secret)

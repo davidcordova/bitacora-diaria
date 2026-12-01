@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import logging
 from flask import Blueprint, request, jsonify, g
 
@@ -35,9 +36,10 @@ def handle_sugerencias():
     now_peru = get_peru_now_str()
 
     if request.method == 'POST':
-        data = request.get_json() or {}
-        user_id = data.get('user_id')
-        colaborador = (data.get('colaborador') or '').strip()
+        data = request.get_json(silent=True) or {}
+        acting_u = getattr(g, 'current_user', None) or {}
+        user_id = acting_u.get('id') or data.get('user_id')
+        colaborador = (acting_u.get('full_name') or data.get('colaborador') or '').strip()
         es_anonimo = 1 if data.get('es_anonimo') else 0
         categoria = data.get('categoria') or 'sistema'
         titulo = (data.get('titulo') or '').strip()
@@ -116,13 +118,19 @@ def votar_sugerencia(sug_id):
     if request.method == 'OPTIONS':
         return jsonify({}), 200
 
-    data = request.get_json() or {}
-    user_id = data.get('user_id')
+    data = request.get_json(silent=True) or {}
+    acting_u = getattr(g, 'current_user', None) or {}
+    user_id = acting_u.get('id') or data.get('user_id')
     if not user_id:
         return jsonify({"error": "user_id es requerido para votar"}), 400
 
     conn = get_db()
     cursor = conn.cursor()
+
+    sug_exists = cursor.execute("SELECT id FROM buzon_sugerencias WHERE id = ?", (sug_id,)).fetchone()
+    if not sug_exists:
+        conn.close()
+        return jsonify({"error": "Sugerencia no encontrada"}), 404
 
     existing_vote = cursor.execute(
         "SELECT id FROM buzon_votos WHERE sugerencia_id = ? AND user_id = ?",
@@ -134,9 +142,12 @@ def votar_sugerencia(sug_id):
         cursor.execute("UPDATE buzon_sugerencias SET votos = MAX(0, votos - 1) WHERE id = ?", (sug_id,))
         voted = False
     else:
-        cursor.execute("INSERT INTO buzon_votos (sugerencia_id, user_id) VALUES (?, ?)", (sug_id, user_id))
-        cursor.execute("UPDATE buzon_sugerencias SET votos = votos + 1 WHERE id = ?", (sug_id,))
-        voted = True
+        try:
+            cursor.execute("INSERT INTO buzon_votos (sugerencia_id, user_id) VALUES (?, ?)", (sug_id, user_id))
+            cursor.execute("UPDATE buzon_sugerencias SET votos = votos + 1 WHERE id = ?", (sug_id,))
+            voted = True
+        except sqlite3.IntegrityError:
+            voted = True
 
     conn.commit()
     sug = cursor.execute("SELECT votos FROM buzon_sugerencias WHERE id = ?", (sug_id,)).fetchone()
@@ -206,8 +217,9 @@ def delete_sugerencia(sug_id):
         return jsonify({}), 200
 
     data = request.get_json(silent=True) or {}
-    user_id = data.get('user_id')
-    user_role = data.get('role')
+    acting_u = getattr(g, 'current_user', None) or {}
+    user_id = acting_u.get('id') or data.get('user_id')
+    user_role = acting_u.get('role') or data.get('role')
 
     conn = get_db()
     cursor = conn.cursor()
@@ -286,12 +298,13 @@ def mark_notification_read(notif_id):
     return jsonify({"success": True}), 200
 
 
-@buzon_bp.route('/api/notifications/read-all', methods=['POST', 'OPTIONS'])
+@buzon_bp.route('/api/notifications/read-all', methods=['POST', 'PUT', 'OPTIONS'])
 def mark_all_notifications_read():
     if request.method == 'OPTIONS':
         return jsonify({}), 200
     data = request.get_json(silent=True) or {}
-    user_id = data.get('user_id')
+    acting_u = getattr(g, 'current_user', None) or {}
+    user_id = acting_u.get('id') or data.get('user_id')
     if user_id:
         conn = get_db()
         cursor = conn.cursor()
@@ -306,7 +319,8 @@ def report_support_error():
     if request.method == 'OPTIONS':
         return jsonify({}), 200
     data = request.get_json(silent=True) or {}
-    user_name = data.get('user_name', 'Usuario anónimo')
+    acting_u = getattr(g, 'current_user', None) or {}
+    user_name = acting_u.get('full_name') or data.get('user_name') or 'Usuario anónimo'
     error_message = data.get('error_message', 'Error no especificado')
     context = data.get('context', 'General')
     screenshot_url = data.get('screenshot_url', '')

@@ -32,6 +32,7 @@ import { api } from '../../services/api';
 import { confirmDialog } from '../DialogHost';
 import { TIPO_SERVICIOS_PRESET, generateVaultPassword } from './VaultConstants';
 import { CatalogTabType } from './VaultCatalogModal';
+import { toSafeExternalUrl } from '../../utils/urlSafety';
 
 interface VaultMasterCredsSectionProps {
   isActive: boolean;
@@ -215,7 +216,7 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
       const payload = {
         ...credFormData,
         empresa_id: credFormData.empresa_id ? Number(credFormData.empresa_id) : undefined,
-        marca_id: credFormData.marca_id ? Number(credFormData.marca_id) : undefined,
+        marca_id: credFormData.marca_id ? Number(credFormData.marca_id) : null,
       };
       if (editingCred) {
         await api.updateItCredential(editingCred.id, {
@@ -517,17 +518,21 @@ export const VaultMasterCredsSection: React.FC<VaultMasterCredsSectionProps> = (
                             </span>
                           )}
                         </div>
-                        {cred.url_acceso && (
-                          <a
-                            href={cred.url_acceso}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-1.5 rounded-lg bg-slate-100 dark:bg-[#1E222D] text-slate-500 hover:text-sky-600 dark:hover:text-sky-400 transition-colors flex items-center justify-center shrink-0"
-                            title="Ir a consola"
-                          >
-                            <ExternalLink className="w-4 h-4" />
-                          </a>
-                        )}
+                        {(() => {
+                          const safeHref = toSafeExternalUrl(cred.url_acceso, { allowTiProtocols: true });
+                          if (!safeHref) return null;
+                          return (
+                            <a
+                              href={safeHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-1.5 rounded-lg bg-slate-100 dark:bg-[#1E222D] text-slate-500 hover:text-sky-600 dark:hover:text-sky-400 transition-colors flex items-center justify-center shrink-0"
+                              title="Ir a consola"
+                            >
+                              <ExternalLink className="w-4 h-4" />
+                            </a>
+                          );
+                        })()}
                       </div>
 
                       {(cred.usuario_login || cred.password_secret || cred.has_password_secret) && (

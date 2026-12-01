@@ -71,10 +71,10 @@ def get_or_create_vault_key() -> bytes:
             if key:
                 return key
             time.sleep(0.05)
+        raise RuntimeError(f"El archivo de clave maestra {KEY_FILE} existe pero no pudo leerse tras esperar su escritura.")
     except Exception as e:
         logger.error("[Crypto] No se pudo guardar la llave de la bóveda en %s: %s", KEY_FILE, e)
-        if os.environ.get('FLASK_ENV') == 'production' or os.environ.get('COOLIFY_RESOURCE_UUID'):
-            raise RuntimeError(f"No se pudo persistir la clave maestra de bóveda en {KEY_FILE}: {e}") from e
+        raise RuntimeError(f"No se pudo persistir la clave maestra de bóveda en {KEY_FILE}: {e}") from e
     return candidate
 
 

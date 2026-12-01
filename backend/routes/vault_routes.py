@@ -31,10 +31,20 @@ logger = logging.getLogger('bitacora')
 vault_bp = Blueprint('vault_routes', __name__)
 
 
+_ALLOWED_URL_SCHEMES = ('http://', 'https://', 'mailto:', 'rdp://', 'ssh://')
+_FORBIDDEN_URL_SCHEMES = ('javascript:', 'data:', 'vbscript:', 'file:')
+_VALID_PLATFORM_USER_ESTADOS = ('activo', 'suspendido', 'por_crear', 'baja')
+_VALID_CRED_AUDIT_ACTIONS = ('view_password', 'copy_password', 'copy_user', 'view', 'export')
+
+
+def _is_vault_manager(user=None):
+    u = user if user is not None else (getattr(g, 'current_user', None) or {})
+    return u.get('role') in ('admin', 'lider')
+
+
 def _require_vault_manager():
     """Restringe la gestión del directorio de cuentas y catálogos TI a administradores y líderes."""
-    user = getattr(g, 'current_user', None) or {}
-    if user.get('role') not in ('admin', 'lider'):
+    if not _is_vault_manager():
         return jsonify({"error": "Acceso restringido a administradores o líderes de equipo"}), 403
     return None
 
@@ -138,17 +148,30 @@ def _resolve_default_empresa_id(cursor, raw_empresa_id=None):
     return int(cursor.lastrowid)
 
 
-def _normalize_quick_url(raw_url):
-    """Normaliza una URL opcional anteponiendo https:// si parece dominio o IP sin esquema."""
+def _validate_safe_url(raw_url):
+    """Valida y normaliza URLs externas permitiendo únicamente esquemas seguros o rutas relativas."""
     val = (raw_url or '').strip()
     if not val:
         return ''
     lower = val.lower()
-    if lower.startswith(('http://', 'https://', 'mailto:', 'ftp://', 'ssh://', '/')):
+    if lower.startswith(_FORBIDDEN_URL_SCHEMES):
+        raise ValueError("Esquema de URL no permitido")
+    if lower.startswith(_ALLOWED_URL_SCHEMES):
         return val
+    if val.startswith('/') and not val.startswith('//'):
+        return val
+    if ':' in val.split('/', 1)[0]:
+        scheme = val.split(':', 1)[0].lower() + ':'
+        if not val.split(':', 1)[1].isdigit():
+            raise ValueError(f"Esquema de URL no permitido: {scheme}")
     if '.' in val or val.startswith('localhost'):
         return f"https://{val}"
-    return val
+    raise ValueError("Formato de URL no válido")
+
+
+def _normalize_quick_url(raw_url):
+    """Normaliza una URL opcional anteponiendo https:// si parece dominio o IP sin esquema."""
+    return _validate_safe_url(raw_url)
 
 
 # =========================================================================
@@ -247,7 +270,11 @@ def api_quick_links():
         user_role = (acting_u.get('role') or 'analista') if acting_u else 'analista'
         is_admin = user_role == 'admin'
         titulo = (data.get('titulo') or '').strip()
-        url = _normalize_quick_url(data.get('url'))
+        try:
+            url = _normalize_quick_url(data.get('url'))
+        except ValueError as ve:
+            conn.close()
+            return jsonify({"error": str(ve)}), 400
 
         if not user_id or not titulo:
             conn.close()
@@ -348,7 +375,14 @@ def api_quick_link_detail(link_id):
             return jsonify({"error": "No tienes permiso para modificar este enlace"}), 403
 
         titulo = (data.get('titulo') or link['titulo']).strip()
-        url = _normalize_quick_url(data['url']) if 'url' in data else (link['url'] or '')
+        if 'url' in data:
+            try:
+                url = _normalize_quick_url(data['url'])
+            except ValueError as ve:
+                conn.close()
+                return jsonify({"error": str(ve)}), 400
+        else:
+            url = link['url'] or ''
         categoria = (data.get('categoria') or link['categoria']).strip()
         descripcion = (data.get('descripcion') if 'descripcion' in data else link['descripcion']) or ''
         icono = data.get('icono') or link['icono']
@@ -379,15 +413,23 @@ def api_quick_link_detail(link_id):
         else:
             shared_with = []
 
+        team_id_to_save = link['team_id'] if 'team_id' in link.keys() else None
+        if visibilidad == 'equipo':
+            u_team_row = cursor.execute("SELECT team_id FROM users WHERE id = ?", (owner_id,)).fetchone()
+            if u_team_row and u_team_row['team_id']:
+                team_id_to_save = u_team_row['team_id']
+            elif acting_u and acting_u.get('team_id'):
+                team_id_to_save = acting_u.get('team_id')
+
         now_peru = get_peru_now_str()
         cursor.execute('''
             UPDATE quick_links SET
                 titulo = ?, url = ?, categoria = ?, descripcion = ?,
                 icono = ?, color = ?, usuario = ?, password = ?,
-                visibilidad = ?, shared_with = ?, updated_at = ?
+                visibilidad = ?, shared_with = ?, team_id = ?, updated_at = ?
             WHERE id = ?
         ''', (titulo, url, categoria, descripcion, icono, color, usuario, password,
-              visibilidad, json.dumps(shared_with), now_peru, link_id))
+              visibilidad, json.dumps(shared_with), team_id_to_save, now_peru, link_id))
         conn.commit()
 
         updated_row = cursor.execute('''
@@ -563,7 +605,11 @@ def api_it_credentials():
         marca_id = data.get('marca_id') or None
         plataforma = (data.get('plataforma') or '').strip()
         tipo_servicio = (data.get('tipo_servicio') or 'General').strip()
-        url_acceso = (data.get('url_acceso') or '').strip()
+        try:
+            url_acceso = _validate_safe_url(data.get('url_acceso'))
+        except ValueError as ve:
+            conn.close()
+            return jsonify({"error": str(ve)}), 400
         usuario_login = (data.get('usuario_login') or '').strip()
         raw_secret = (data.get('password_secret') or '').strip()
         password_secret = encrypt_vault_secret(raw_secret) if raw_secret else ''
@@ -659,10 +705,21 @@ def api_it_credential_detail(cred_id):
             return jsonify({"error": "No tienes permiso de edición sobre esta credencial"}), 403
 
         empresa_id = data.get('empresa_id') or cred['empresa_id']
-        marca_id = data.get('marca_id') if 'marca_id' in data else cred['marca_id']
+        if 'marca_id' in data:
+            raw_m = data.get('marca_id')
+            marca_id = int(raw_m) if raw_m is not None and str(raw_m).strip().isdigit() and int(raw_m) > 0 else None
+        else:
+            marca_id = cred['marca_id']
         plataforma = (data.get('plataforma') or cred['plataforma']).strip()
         tipo_servicio = (data.get('tipo_servicio') or cred['tipo_servicio']).strip()
-        url_acceso = data.get('url_acceso') if 'url_acceso' in data else cred['url_acceso']
+        if 'url_acceso' in data:
+            try:
+                url_acceso = _validate_safe_url(data.get('url_acceso'))
+            except ValueError as ve:
+                conn.close()
+                return jsonify({"error": str(ve)}), 400
+        else:
+            url_acceso = cred['url_acceso']
         usuario_login = (data['usuario_login'] if 'usuario_login' in data else cred['usuario_login']) or ''
         usuario_login = usuario_login.strip()
         if 'password_secret' in data:
@@ -704,13 +761,35 @@ def api_it_credential_audit(cred_id):
         return jsonify({}), 200
 
     data = request.get_json(silent=True) or {}
-    user_id = data.get('user_id')
-    action = data.get('action') or 'view_password'
-    if not user_id:
-        return jsonify({"error": "user_id es requerido"}), 400
+    action = str(data.get('action') or 'view_password').strip()
+    if action not in _VALID_CRED_AUDIT_ACTIONS:
+        return jsonify({"error": "Acción de auditoría no válida"}), 400
 
     conn = get_db()
     cursor = conn.cursor()
+    acting_u = _get_acting_user(cursor, data.get('user_id'))
+    user_id = int(acting_u['id']) if acting_u else data.get('user_id')
+    if not user_id:
+        conn.close()
+        return jsonify({"error": "user_id es requerido"}), 400
+
+    cred = cursor.execute(
+        "SELECT id, created_by FROM it_credentials WHERE id = ? AND is_active = 1",
+        (cred_id,),
+    ).fetchone()
+    if not cred:
+        conn.close()
+        return jsonify({"error": "Credencial no encontrada"}), 404
+
+    is_admin = bool(acting_u and acting_u.get('role') == 'admin')
+    perm = cursor.execute(
+        "SELECT can_view FROM it_credential_permissions WHERE credential_id = ? AND user_id = ?",
+        (cred_id, user_id),
+    ).fetchone()
+    if not is_admin and cred['created_by'] != user_id and not (perm and perm['can_view'] == 1):
+        conn.close()
+        return jsonify({"error": "No tienes permiso para auditar esta credencial"}), 403
+
     cursor.execute('''
         INSERT INTO it_credential_audit (credential_id, user_id, action, ip_or_agent)
         VALUES (?, ?, ?, ?)
@@ -861,7 +940,10 @@ def api_it_platform_users():
         usuario_login = (data.get('usuario_login') or '').strip()
         raw_password = (data.get('password_actual') or '').strip()
         password_actual = encrypt_vault_secret(raw_password) if raw_password else ''
-        estado = data.get('estado') or 'activo'
+        estado = (data.get('estado') or 'activo').strip()
+        if estado not in _VALID_PLATFORM_USER_ESTADOS:
+            conn.close()
+            return jsonify({"error": f"Estado inválido. Valores permitidos: {', '.join(_VALID_PLATFORM_USER_ESTADOS)}"}), 400
         notas = (data.get('notas') or '').strip()
         created_by = int(acting_u['id']) if acting_u else (data.get('created_by') or 1)
 
@@ -923,7 +1005,11 @@ def api_it_platform_user_detail(user_id):
         data = request.get_json(silent=True) or {}
         acting_u = _get_acting_user(cursor, data.get('updated_by'))
         empresa_id = data.get('empresa_id') or existing['empresa_id']
-        marca_id = data.get('marca_id') if 'marca_id' in data else existing['marca_id']
+        if 'marca_id' in data:
+            raw_m = data.get('marca_id')
+            marca_id = int(raw_m) if raw_m is not None and str(raw_m).strip().isdigit() and int(raw_m) > 0 else None
+        else:
+            marca_id = existing['marca_id']
         plataforma = (data.get('plataforma') or existing['plataforma']).strip()
         colaborador_nombre = ((data['colaborador_nombre'] if 'colaborador_nombre' in data else existing['colaborador_nombre']) or '').strip()
         colaborador_cargo = (data.get('colaborador_cargo') if 'colaborador_cargo' in data else existing['colaborador_cargo']) or ''
@@ -940,7 +1026,10 @@ def api_it_platform_user_detail(user_id):
                 password_actual = existing['password_actual']
         else:
             password_actual = existing['password_actual']
-        estado = data.get('estado') or existing['estado']
+        estado = (data.get('estado') or existing['estado']).strip()
+        if estado not in _VALID_PLATFORM_USER_ESTADOS:
+            conn.close()
+            return jsonify({"error": f"Estado inválido. Valores permitidos: {', '.join(_VALID_PLATFORM_USER_ESTADOS)}"}), 400
         notas = (data.get('notas') if 'notas' in data else existing['notas']) or ''
         updated_by = int(acting_u['id']) if acting_u else data.get('updated_by')
 
@@ -1426,6 +1515,14 @@ def api_it_platform_users_export():
     query += " ORDER BY e.nombre ASC, pu.plataforma ASC, pu.colaborador_nombre ASC"
     cursor.execute(query, params)
     raw_users = cursor.fetchall()
+    if include_passwords and raw_users:
+        acting_u = _get_acting_user(cursor)
+        actor_uid = int(acting_u['id']) if acting_u else None
+        if actor_uid:
+            for r in raw_users:
+                _log_platform_user_audit(cursor, r['id'], actor_uid, 'export_passwords', request.remote_addr)
+            conn.commit()
+        logger.info("[Vault Audit] Usuario %s exportó %d cuentas con contraseñas", actor_uid, len(raw_users))
     conn.close()
 
     if not _HAS_OPENPYXL:
@@ -1673,6 +1770,7 @@ def api_it_platform_users_import():
     conn = get_db()
     cursor = conn.cursor()
     now_peru = get_peru_now_str()
+    is_mgr = _is_vault_manager(acting_user)
 
     created_count = 0
     updated_count = 0
@@ -1703,6 +1801,9 @@ def api_it_platform_users_import():
             if emp_lower in empresas_map:
                 empresa_id = empresas_map[emp_lower]
             else:
+                if not is_mgr:
+                    errors.append(f"Fila #{idx}: La empresa '{emp_name}' no existe y requiere permiso de administrador o líder para crearse.")
+                    continue
                 cursor.execute("INSERT INTO it_empresas (nombre, color, created_at) VALUES (?, '#0284C7', ?)", (emp_name, now_peru))
                 empresa_id = cursor.lastrowid
                 empresas_map[emp_lower] = empresa_id
@@ -1714,27 +1815,29 @@ def api_it_platform_users_import():
                 if m_key in marcas_map:
                     marca_id = marcas_map[m_key]
                 else:
+                    if not is_mgr:
+                        errors.append(f"Fila #{idx}: La marca '{marca_name}' no existe y requiere permiso de administrador o líder para crearse.")
+                        continue
                     cursor.execute("INSERT INTO it_marcas (empresa_id, nombre, created_at) VALUES (?, ?, ?)", (empresa_id, marca_name, now_peru))
                     marca_id = cursor.lastrowid
                     marcas_map[m_key] = marca_id
 
             plat_lower = plat_name.lower()
             if plat_lower not in plataformas_map:
+                if not is_mgr:
+                    errors.append(f"Fila #{idx}: La plataforma '{plat_name}' no existe y requiere permiso de administrador o líder para crearse.")
+                    continue
                 cursor.execute("INSERT INTO it_plataformas (nombre, tipo_servicio, color, created_at) VALUES (?, 'General', '#0284C7', ?)", (plat_name, now_peru))
                 plataformas_map[plat_lower] = cursor.lastrowid
 
-            raw_password = (r.get('password_actual') or '').strip()
-            if not raw_password:
-                chars = string.ascii_letters + string.digits + "!@#$"
-                raw_password = "Temp#" + "".join(secrets.choice(chars) for _ in range(8))
-
-            encrypted_pass = encrypt_vault_secret(raw_password)
+            input_password = (r.get('password_actual') or '').strip()
+            encrypted_input = encrypt_vault_secret(input_password) if input_password else ''
 
             cargo = (r.get('colaborador_cargo') or '').strip()
             email = (r.get('colaborador_email') or '').strip()
             telefono = (r.get('colaborador_telefono') or '').strip()
-            estado = r.get('estado') or 'activo'
-            if estado not in ['activo', 'por_crear', 'suspendido', 'baja']:
+            estado = (r.get('estado') or 'activo').strip()
+            if estado not in _VALID_PLATFORM_USER_ESTADOS:
                 estado = 'activo'
             notas = (r.get('notas') or '').strip()
 
@@ -1762,13 +1865,18 @@ def api_it_platform_users_import():
                             updated_at = ?
                         WHERE id = ?
                     ''', (marca_id, colab_name, cargo, email, telefono,
-                          raw_password, raw_password, encrypted_pass,
+                          input_password, input_password, encrypted_input,
                           estado, notas, created_by, now_peru, existing_id))
                     _log_platform_user_audit(cursor, existing_id, created_by, 'import_update', request.remote_addr)
                     updated_count += 1
                 else:
                     skipped_count += 1
             else:
+                new_plain = input_password
+                if not new_plain:
+                    chars = string.ascii_letters + string.digits + "!@#$"
+                    new_plain = "Temp#" + "".join(secrets.choice(chars) for _ in range(8))
+                encrypted_new = encrypt_vault_secret(new_plain)
                 cursor.execute('''
                     INSERT INTO it_platform_users (
                         empresa_id, marca_id, plataforma, colaborador_nombre, colaborador_cargo,
@@ -1776,7 +1884,7 @@ def api_it_platform_users_import():
                         estado, ultimo_reseteo, notas, created_by, created_at, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (empresa_id, marca_id, plat_name, colab_name, cargo,
-                      email, telefono, usr_login, encrypted_pass,
+                      email, telefono, usr_login, encrypted_new,
                       estado, now_peru, notas, created_by, now_peru, now_peru))
                 _log_platform_user_audit(cursor, cursor.lastrowid, created_by, 'import_create', request.remote_addr)
                 created_count += 1

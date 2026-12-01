@@ -429,9 +429,14 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 
   const handleDeleteTeam = async (id: number) => {
     if (await confirmDialog('¿Deseas eliminar este equipo? Sus miembros quedarán sin equipo asignado.')) {
-      await api.deleteTeam(id);
-      onRefreshTeams();
-      loadUsers();
+      try {
+        await api.deleteTeam(id);
+        onRefreshTeams();
+        loadUsers();
+        showFeedback('Equipo eliminado correctamente', 3000);
+      } catch (err: any) {
+        void alertDialog(err?.message || 'No se pudo eliminar el equipo');
+      }
     }
   };
 

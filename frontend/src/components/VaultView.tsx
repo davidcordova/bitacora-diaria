@@ -459,8 +459,10 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, users = [], o
     try {
       const creds = unlockMode === 'pin' ? { pin: unlockPinInput } : { password: unlockPasswordInput };
       const res = await api.verifyVaultUnlock(currentUser.id, creds);
+      const ttl = res.expires_in || UNLOCK_WINDOW_SECONDS;
+      unlockExpiresAtRef.current = Date.now() + ttl * 1000;
+      setUnlockRemainingSeconds(ttl);
       setIsVaultUnlocked(true);
-      setUnlockRemainingSeconds(res.expires_in || UNLOCK_WINDOW_SECONDS);
       setIsUnlockModalOpen(false);
       setUnlockPinInput('');
       setUnlockPasswordInput('');
@@ -736,7 +738,7 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, users = [], o
       const payload = {
         ...userFormData,
         empresa_id: userFormData.empresa_id ? Number(userFormData.empresa_id) : undefined,
-        marca_id: userFormData.marca_id ? Number(userFormData.marca_id) : undefined,
+        marca_id: userFormData.marca_id ? Number(userFormData.marca_id) : null,
       };
       if (editingPlatformUser) {
         await api.updateItPlatformUser(editingPlatformUser.id, {
@@ -1859,13 +1861,16 @@ export const VaultView: React.FC<VaultViewProps> = ({ currentUser, users = [], o
                     type="text"
                     placeholder="ej. lcordova@..."
                     value={userFormData.usuario_login}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextLogin = e.target.value;
+                      const shouldMirrorEmail =
+                        isMailPlatform(userFormData.plataforma) || nextLogin.includes('@');
                       setUserFormData({
                         ...userFormData,
-                        usuario_login: e.target.value,
-                        colaborador_email: e.target.value,
-                      })
-                    }
+                        usuario_login: nextLogin,
+                        colaborador_email: shouldMirrorEmail ? nextLogin : userFormData.colaborador_email,
+                      });
+                    }}
                     className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1E222D] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 font-mono text-xs"
                   />
                 </div>

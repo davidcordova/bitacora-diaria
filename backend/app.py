@@ -1,6 +1,8 @@
 import os
 import json
 import base64
+import hmac
+import secrets
 import sqlite3
 import threading
 import time
@@ -325,7 +327,7 @@ def upload_file():
             if _upload_ext(safe_name) not in ALLOWED_UPLOAD_EXTENSIONS:
                 return jsonify({"error": f"Tipo de archivo no permitido (.{_upload_ext(safe_name) or 'sin extensión'}). Usa imágenes, PDF, documentos Office, ZIP o video."}), 400
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            unique_name = f"{timestamp}_{safe_name}"
+            unique_name = f"{timestamp}_{secrets.token_hex(4)}_{safe_name}"
             filepath = os.path.join(UPLOAD_FOLDER, unique_name)
             file.save(filepath)
 
@@ -360,7 +362,7 @@ def upload_file():
                 safe_nombre = f"{safe_nombre.rsplit('.', 1)[0]}.{BASE64_MIME_EXT[mime_type]}"
 
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            unique_name = f"{timestamp}_{safe_nombre}"
+            unique_name = f"{timestamp}_{secrets.token_hex(4)}_{safe_nombre}"
             filepath = os.path.join(UPLOAD_FOLDER, unique_name)
 
             try:
@@ -391,6 +393,21 @@ def serve_uploaded_file(filename):
 
 
 # ==================== AUTHENTICATION ====================
+
+def _verify_password(stored_hash, password):
+    """Verifica contraseña contra hash Werkzeug; solo acepta texto plano legado cuando no hay prefijo de hash digest."""
+    if not stored_hash or not password:
+        return False, False
+    try:
+        if check_password_hash(stored_hash, password):
+            return True, False
+    except Exception:
+        pass
+    if not str(stored_hash).startswith(('scrypt:', 'pbkdf2:', 'sha256$', '$2a$', '$2b$', '$2y$')):
+        if hmac.compare_digest(str(stored_hash), str(password)):
+            return True, True
+    return False, False
+
 
 @app.route('/api/auth/login', methods=['POST', 'OPTIONS'])
 def login():
@@ -426,14 +443,8 @@ def login():
         return jsonify({"error": "Usuario desactivado. Contacta al administrador"}), 403
 
     stored_hash = user['password_hash']
-    password_matches = False
-    try:
-        password_matches = check_password_hash(stored_hash, password)
-    except Exception:
-        password_matches = False
-
-    if not password_matches and stored_hash and stored_hash == password:
-        password_matches = True
+    password_matches, is_legacy_plain = _verify_password(stored_hash, password)
+    if password_matches and is_legacy_plain:
         stored_hash = generate_password_hash(password)
         cursor.execute("UPDATE users SET password_hash = ? WHERE id = ?", (stored_hash, user['id']))
         conn.commit()
@@ -502,13 +513,7 @@ def change_password():
         conn.close()
         return jsonify({"error": "Debes ingresar tu contraseña actual"}), 400
     if current_password:
-        password_matches = False
-        try:
-            password_matches = check_password_hash(stored_hash, current_password)
-        except Exception:
-            password_matches = (stored_hash == current_password)
-        if not password_matches and stored_hash == current_password:
-            password_matches = True
+        password_matches, _ = _verify_password(stored_hash, current_password)
 
         if not password_matches:
             conn.close()
@@ -554,7 +559,10 @@ def update_profile():
 
     conn = get_db()
     cursor = conn.cursor()
-    u = cursor.execute("SELECT id, username, password_hash, role, team_id, is_active FROM users WHERE id = ?", (user_id,)).fetchone()
+    u = cursor.execute(
+        "SELECT id, username, password_hash, role, team_id, is_active, COALESCE(must_change_password, 0) AS must_change_password FROM users WHERE id = ?",
+        (user_id,),
+    ).fetchone()
     if not u:
         conn.close()
         return jsonify({"error": "Usuario no encontrado"}), 404
@@ -569,17 +577,14 @@ def update_profile():
             return jsonify({"error": "Debes ingresar tu contraseña actual para establecer una nueva"}), 400
 
         stored_hash = u['password_hash']
-        password_matches = False
-        try:
-            password_matches = check_password_hash(stored_hash, current_password)
-        except Exception:
-            password_matches = (stored_hash == current_password)
-        if not password_matches and stored_hash == current_password:
-            password_matches = True
+        password_matches, _ = _verify_password(stored_hash, current_password)
 
         if not password_matches:
             conn.close()
             return jsonify({"error": "La contraseña actual es incorrecta"}), 400
+        if current_password == new_password:
+            conn.close()
+            return jsonify({"error": "La nueva contraseña debe ser distinta de la actual"}), 400
 
         new_hash = generate_password_hash(new_password)
         cursor.execute("""
@@ -644,6 +649,7 @@ def rollover_user_open_tasks(cursor, u_id, u_name, today_str, now_peru):
             WHERE a_child.parent_task_id = a.id
               AND COALESCE(a_child.tipo_vinculo, 'continuacion') IN ('', 'continuacion')
               AND b_child.fecha > b.fecha
+              AND (b_child.user_id = b.user_id OR (b_child.user_id IS NULL AND b.user_id IS NULL))
           )
         ORDER BY b.fecha DESC, a.id DESC
     ''', (u_id, u_name or '', today_str)).fetchall()
@@ -673,6 +679,7 @@ def rollover_user_open_tasks(cursor, u_id, u_name, today_str, now_peru):
 
     filtered_tasks = []
     stale_to_close = []
+    dismissed_dupes_count = 0
     seen_desc_keys = set()
     for task in open_tasks:
         desc_key = normalize_desc_key(task['descripcion'])
@@ -684,6 +691,7 @@ def rollover_user_open_tasks(cursor, u_id, u_name, today_str, now_peru):
             continue
         if desc_key in seen_desc_keys:
             cursor.execute("UPDATE actividades SET rollover_dismissed = 1 WHERE id = ?", (task['id'],))
+            dismissed_dupes_count += 1
             continue
         seen_desc_keys.add(desc_key)
         filtered_tasks.append(task)
@@ -696,7 +704,7 @@ def rollover_user_open_tasks(cursor, u_id, u_name, today_str, now_peru):
         )
 
     if not filtered_tasks:
-        return len(stale_to_close)
+        return len(stale_to_close) + dismissed_dupes_count
 
     filtered_tasks.reverse()
 
@@ -808,7 +816,7 @@ def rollover_user_open_tasks(cursor, u_id, u_name, today_str, now_peru):
         current_order += 1
         rolled_count += 1
 
-    return rolled_count + len(stale_to_close)
+    return rolled_count + len(stale_to_close) + dismissed_dupes_count
 
 
 @app.route('/api/bitacoras', methods=['GET'])
@@ -836,18 +844,19 @@ def get_bitacoras():
         offset = 0
     offset = max(0, offset)
 
+    acting_user = getattr(g, 'current_user', None)
     today_str = get_peru_today_str()
     if offset == 0 and (not fecha or fecha == today_str):
         target_uid = user_id or requesting_user_id
         if target_uid:
             target_user = cursor.execute("SELECT id, full_name FROM users WHERE id = ?", (target_uid,)).fetchone()
-            if target_user:
+            if target_user and (not acting_user or user_can_access_owner(acting_user, target_user['id'])):
                 rolled = rollover_user_open_tasks(cursor, target_user['id'], target_user['full_name'], today_str, get_peru_now_str())
                 if rolled > 0:
                     conn.commit()
         elif colaborador:
             target_user = cursor.execute("SELECT id, full_name FROM users WHERE LOWER(full_name) = LOWER(?) OR LOWER(username) = LOWER(?)", (colaborador, colaborador)).fetchone()
-            if target_user:
+            if target_user and (not acting_user or user_can_access_owner(acting_user, target_user['id'])):
                 rolled = rollover_user_open_tasks(cursor, target_user['id'], target_user['full_name'], today_str, get_peru_now_str())
                 if rolled > 0:
                     conn.commit()
@@ -1055,6 +1064,53 @@ def _find_or_create_bitacora(cursor, user_id, colaborador, fecha, area='Sistemas
         return b_id
 
 
+def _validate_parent_task_id(cursor, raw_parent_id, acting_user, self_act_id=None):
+    """Valida que parent_task_id no apunte a sí mismo ni a una actividad inaccesible de otro usuario."""
+    if not raw_parent_id or not str(raw_parent_id).isdigit():
+        return None, None
+    pid = int(raw_parent_id)
+    if self_act_id is not None and pid == int(self_act_id):
+        return None, None
+    prow = cursor.execute(
+        '''
+        SELECT a.id, b.user_id AS owner_id
+        FROM actividades a
+        JOIN bitacoras b ON a.bitacora_id = b.id
+        WHERE a.id = ?
+        ''',
+        (pid,),
+    ).fetchone()
+    if not prow:
+        return None, None
+    if acting_user and not user_can_access_owner(acting_user, prow['owner_id']):
+        return None, ("No tienes permiso para vincular una actividad padre de otro colaborador", 403)
+    return pid, None
+
+
+def _unlink_removed_shared_copies(cursor, owner_user_id, fecha, kept_shared_with, shared_uuid, now_peru):
+    """Desvincula copias compartidas en bitácoras de colaboradores removidos para evitar sobrescrituras futuras."""
+    if not shared_uuid:
+        return
+    kept_set = {int(x) for x in (kept_shared_with or []) if str(x).isdigit()}
+    if owner_user_id:
+        kept_set.add(int(owner_user_id))
+    rows = cursor.execute(
+        '''
+        SELECT a.id, b.user_id
+        FROM actividades a
+        JOIN bitacoras b ON a.bitacora_id = b.id
+        WHERE a.shared_uuid = ? AND b.fecha = ?
+        ''',
+        (shared_uuid, fecha),
+    ).fetchall()
+    for r in rows:
+        if r['user_id'] is not None and int(r['user_id']) not in kept_set:
+            cursor.execute(
+                "UPDATE actividades SET shared_uuid = NULL, shared_with = '[]', updated_at = ? WHERE id = ?",
+                (now_peru, r['id']),
+            )
+
+
 def _sync_shared_copies_same_day(cursor, owner_user_id, fecha, shared_with_val, shared_uuid, act_payload, now_peru):
     """Sincroniza copias de una tarea compartida hacia las bitácoras del mismo día de los co-autores."""
     touched_bitacoras = set()
@@ -1067,11 +1123,21 @@ def _sync_shared_copies_same_day(cursor, owner_user_id, fecha, shared_with_val, 
     for target_uid in shared_with_val:
         if owner_user_id and str(target_uid) == str(owner_user_id):
             continue
-        target_u = cursor.execute("SELECT id, full_name FROM users WHERE id = ?", (target_uid,)).fetchone()
+        target_u = cursor.execute(
+            "SELECT id, full_name FROM users WHERE id = ? AND COALESCE(is_active, 1) = 1",
+            (target_uid,),
+        ).fetchone()
         if not target_u:
             continue
 
-        target_b_id = _find_or_create_bitacora(
+        existing_b = cursor.execute(
+            "SELECT id, estado FROM bitacoras WHERE user_id = ? AND fecha = ? ORDER BY id ASC LIMIT 1",
+            (target_u['id'], fecha),
+        ).fetchone()
+        if existing_b and existing_b['estado'] in ('cerrada', 'cerrada_sistema', 'completada', 'enviada'):
+            continue
+
+        target_b_id = existing_b['id'] if existing_b else _find_or_create_bitacora(
             cursor,
             target_u['id'],
             target_u['full_name'],
@@ -1182,8 +1248,10 @@ def update_bitacora_header(bitacora_id=None):
 
         if raw_b_id and str(raw_b_id).isdigit():
             row = cursor.execute("SELECT * FROM bitacoras WHERE id = ?", (int(raw_b_id),)).fetchone()
+            acting_user = getattr(g, 'current_user', None)
             if row and (not fecha or row['fecha'] == fecha) and (
-                row['user_id'] is None or not user_id or str(row['user_id']) == str(user_id)
+                (not acting_user or user_can_access_owner(acting_user, row['user_id']))
+                and (row['user_id'] is None or not user_id or str(row['user_id']) == str(user_id))
             ):
                 target_b = row
                 bitacora_id = row['id']
@@ -1324,10 +1392,12 @@ def save_bitacora():
 
         bitacora_id = None
         raw_b_id = data.get('id')
+        acting_user = getattr(g, 'current_user', None)
         if raw_b_id is not None and str(raw_b_id).isdigit():
             row = cursor.execute("SELECT id, user_id, fecha FROM bitacoras WHERE id = ?", (int(raw_b_id),)).fetchone()
             if row and row['fecha'] == fecha and (
-                row['user_id'] is None or not user_id or str(row['user_id']) == str(user_id)
+                (not acting_user or user_can_access_owner(acting_user, row['user_id']))
+                and (row['user_id'] is None or not user_id or str(row['user_id']) == str(user_id))
             ):
                 bitacora_id = row['id']
         if not bitacora_id:
@@ -1457,11 +1527,19 @@ def save_bitacora():
                     shared_with_val = []
             shared_with_json = json.dumps(shared_with_val)
 
-            shared_uuid = act.get('shared_uuid')
+            shared_uuid = srv_row_chk.get('shared_uuid') if target_act_id else None
             if shared_with_val and not shared_uuid:
-                shared_uuid = f"sync-{int(time.time()*1000)}-{idx}-{user_id}"
-            parent_task_id = int(act['parent_task_id']) if act.get('parent_task_id') and str(act['parent_task_id']).isdigit() else None
-            if target_act_id and parent_task_id == target_act_id:
+                shared_uuid = f"sync-{secrets.token_urlsafe(12)}"
+            elif target_act_id and srv_row_chk.get('shared_uuid') and not shared_with_val:
+                _unlink_removed_shared_copies(cursor, user_id, fecha, [], srv_row_chk['shared_uuid'], now_peru)
+                shared_uuid = None
+            elif target_act_id and srv_row_chk.get('shared_uuid') and shared_with_val:
+                _unlink_removed_shared_copies(cursor, user_id, fecha, shared_with_val, srv_row_chk['shared_uuid'], now_peru)
+
+            parent_task_id, p_err = _validate_parent_task_id(
+                cursor, act.get('parent_task_id'), acting_user, self_act_id=target_act_id
+            )
+            if p_err:
                 parent_task_id = None
             comentarios = act.get('comentarios', '') or ''
             tipo_vinculo = act.get('tipo_vinculo', 'continuacion') or 'continuacion'
@@ -1598,7 +1676,6 @@ def save_bitacora():
                 del_id = int(raw_del)
                 if del_id in active_by_id and del_id not in matched_target_ids.values():
                     mark_lineage_rollover_dismissed(cursor, [del_id])
-                    relink_children_before_delete(cursor, [del_id])
                     cursor.execute("UPDATE actividades SET is_deleted = 1, deleted_at = ? WHERE id = ?", (now_peru, del_id))
 
         recalculate_bitacora_durations(cursor, bitacora_id, fecha=fecha, now_peru=now_peru)
@@ -1649,7 +1726,7 @@ def _same_day_shared_siblings(cursor, act_id, shared_uuid):
     if not shared_uuid:
         return []
     return cursor.execute('''
-        SELECT a.id, a.bitacora_id FROM actividades a
+        SELECT a.id, a.bitacora_id, b.user_id AS owner_id FROM actividades a
         JOIN bitacoras b ON a.bitacora_id = b.id
         WHERE a.shared_uuid = ? AND a.id != ?
           AND (a.is_deleted IS NULL OR a.is_deleted = 0)
@@ -1768,11 +1845,14 @@ def create_actividad_atomica():
     estado = act_in.get('estado', 'en_proceso') or 'en_proceso'
     comentarios = act_in.get('comentarios', '') or ''
     tipo_vinculo = act_in.get('tipo_vinculo', 'continuacion') or 'continuacion'
-    parent_task_id = (
-        int(act_in['parent_task_id'])
-        if act_in.get('parent_task_id') and str(act_in['parent_task_id']).isdigit()
-        else None
+    acting_user = getattr(g, 'current_user', None)
+    parent_task_id, p_err = _validate_parent_task_id(
+        cursor, act_in.get('parent_task_id'), acting_user,
+        self_act_id=existing_row['id'] if existing_row else None,
     )
+    if p_err:
+        conn.close()
+        return jsonify({"error": p_err[0]}), p_err[1]
 
     evidencias_clean = sanitize_evidencias(act_in.get('evidencias', []), descripcion)
     evidencias_json = json.dumps(evidencias_clean)
@@ -1784,48 +1864,77 @@ def create_actividad_atomica():
         except Exception:
             shared_with_val = []
     shared_with_json = json.dumps(shared_with_val)
-    shared_uuid = act_in.get('shared_uuid')
+    existing_su = None
+    if existing_row:
+        su_row = cursor.execute("SELECT shared_uuid FROM actividades WHERE id = ?", (existing_row['id'],)).fetchone()
+        existing_su = su_row['shared_uuid'] if su_row else None
+    shared_uuid = existing_su
     if shared_with_val and not shared_uuid:
-        shared_uuid = f"sync-{int(time.time()*1000)}-{user_id or 0}"
+        shared_uuid = f"sync-{secrets.token_urlsafe(12)}"
+    elif existing_su and not shared_with_val:
+        _unlink_removed_shared_copies(cursor, user_id, fecha, [], existing_su, now_peru)
+        shared_uuid = None
+    elif existing_su and shared_with_val:
+        _unlink_removed_shared_copies(cursor, user_id, fecha, shared_with_val, existing_su, now_peru)
+
+    def _update_existing_atomic(target_id):
+        cursor.execute('''
+            UPDATE actividades SET
+                hora_inicio = ?, hora_fin = ?, duracion_min = ?,
+                tipo_trabajo = ?, descripcion = ?, para_cliente = ?,
+                estado = ?, evidencias = ?, shared_with = ?,
+                shared_uuid = ?,
+                comentarios = ?, parent_task_id = ?, tipo_vinculo = ?,
+                updated_by_user_id = ?, updated_at = ?, last_stagnant_notified_at = NULL
+            WHERE id = ?
+        ''', (
+            act_hora_inicio, act_hora_fin, duracion,
+            tipo_trabajo, descripcion, norm_cliente,
+            estado, evidencias_json, shared_with_json,
+            shared_uuid, comentarios, parent_task_id, tipo_vinculo,
+            effective_creator_id, now_peru, target_id
+        ))
 
     try:
         if existing_row:
             act_id = existing_row['id']
-            cursor.execute('''
-                UPDATE actividades SET
-                    hora_inicio = ?, hora_fin = ?, duracion_min = ?,
-                    tipo_trabajo = ?, descripcion = ?, para_cliente = ?,
-                    estado = ?, evidencias = ?, shared_with = ?,
-                    shared_uuid = COALESCE(?, shared_uuid),
-                    comentarios = ?, parent_task_id = ?, tipo_vinculo = ?,
-                    updated_by_user_id = ?, updated_at = ?, last_stagnant_notified_at = NULL
-                WHERE id = ?
-            ''', (
-                act_hora_inicio, act_hora_fin, duracion,
-                tipo_trabajo, descripcion, norm_cliente,
-                estado, evidencias_json, shared_with_json,
-                shared_uuid, comentarios, parent_task_id, tipo_vinculo,
-                effective_creator_id, now_peru, act_id
-            ))
+            _update_existing_atomic(act_id)
         else:
             next_orden = cursor.execute(
                 "SELECT COALESCE(MAX(orden), -1) + 1 FROM actividades WHERE bitacora_id = ? AND (is_deleted IS NULL OR is_deleted = 0)",
                 (bitacora_id,)
             ).fetchone()[0]
-            cursor.execute('''
-                INSERT INTO actividades (
-                    bitacora_id, orden, hora_inicio, hora_fin, duracion_min,
-                    tipo_trabajo, descripcion, para_cliente, estado, evidencias,
-                    shared_with, shared_uuid, client_uid, comentarios, parent_task_id, tipo_vinculo,
-                    created_by_user_id, updated_by_user_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (
-                bitacora_id, next_orden, act_hora_inicio, act_hora_fin, duracion,
-                tipo_trabajo, descripcion, norm_cliente, estado, evidencias_json,
-                shared_with_json, shared_uuid, client_uid, comentarios, parent_task_id, tipo_vinculo,
-                effective_creator_id, effective_creator_id, now_peru, now_peru
-            ))
-            act_id = cursor.lastrowid
+            try:
+                cursor.execute('''
+                    INSERT INTO actividades (
+                        bitacora_id, orden, hora_inicio, hora_fin, duracion_min,
+                        tipo_trabajo, descripcion, para_cliente, estado, evidencias,
+                        shared_with, shared_uuid, client_uid, comentarios, parent_task_id, tipo_vinculo,
+                        created_by_user_id, updated_by_user_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    bitacora_id, next_orden, act_hora_inicio, act_hora_fin, duracion,
+                    tipo_trabajo, descripcion, norm_cliente, estado, evidencias_json,
+                    shared_with_json, shared_uuid, client_uid, comentarios, parent_task_id, tipo_vinculo,
+                    effective_creator_id, effective_creator_id, now_peru, now_peru
+                ))
+                act_id = cursor.lastrowid
+            except sqlite3.IntegrityError:
+                if not client_uid:
+                    raise
+                race_row = cursor.execute(
+                    "SELECT id, is_deleted FROM actividades WHERE bitacora_id = ? AND client_uid = ? LIMIT 1",
+                    (bitacora_id, client_uid),
+                ).fetchone()
+                if not race_row:
+                    raise
+                if race_row['is_deleted']:
+                    conn.rollback()
+                    conn.close()
+                    return jsonify({"error": "La actividad ya fue eliminada previamente"}), 409
+                act_id = race_row['id']
+                existing_row = race_row
+                _update_existing_atomic(act_id)
 
         touched = _sync_shared_copies_same_day(
             cursor, user_id, fecha, shared_with_val, shared_uuid,
@@ -1993,7 +2102,12 @@ def revisar_actividad(act_id):
 
     nuevo_estado, titulo = REVISION_DECISIONS[decision]
     now_peru = get_peru_now_str()
-    ids = [act_id] + [s['id'] for s in _same_day_shared_siblings(cursor, act_id, act['shared_uuid'])]
+    reviewable_sibs = [
+        s['id']
+        for s in _same_day_shared_siblings(cursor, act_id, act['shared_uuid'])
+        if user_can_review_owner(reviewer, s['owner_id'])
+    ]
+    ids = [act_id] + reviewable_sibs
     for target in ids:
         cursor.execute('''
             UPDATE actividades SET estado = ?, revision_decision = ?, revision_comentario = ?,
@@ -2084,15 +2198,28 @@ def update_actividad_detalle(act_id):
     shared_with_val = data.get('shared_with')
     shared_with_json = json.dumps(shared_with_val) if isinstance(shared_with_val, list) else None
     eff_shared_uuid = act['shared_uuid']
-    if isinstance(shared_with_val, list) and len(shared_with_val) > 0 and not eff_shared_uuid:
-        eff_shared_uuid = f"sync-{int(time.time()*1000)}-{act_id}-{act['owner_id'] or 0}"
+    clear_shared_uuid = False
+    if isinstance(shared_with_val, list):
+        if len(shared_with_val) > 0:
+            if not eff_shared_uuid:
+                eff_shared_uuid = f"sync-{secrets.token_urlsafe(12)}"
+            else:
+                _unlink_removed_shared_copies(cursor, act['owner_id'], act['bitacora_fecha'], shared_with_val, eff_shared_uuid, now_peru)
+        elif eff_shared_uuid:
+            _unlink_removed_shared_copies(cursor, act['owner_id'], act['bitacora_fecha'], [], eff_shared_uuid, now_peru)
+            eff_shared_uuid = None
+            clear_shared_uuid = True
 
+    acting_user = getattr(g, 'current_user', None)
     has_parent_key = 1 if 'parent_task_id' in data else 0
-    parent_task_id_param = (
-        int(data['parent_task_id'])
-        if data.get('parent_task_id') and str(data['parent_task_id']).isdigit() and int(data['parent_task_id']) != act_id
-        else None
-    )
+    parent_task_id_param = None
+    if has_parent_key and data.get('parent_task_id'):
+        parent_task_id_param, p_err = _validate_parent_task_id(
+            cursor, data.get('parent_task_id'), acting_user, self_act_id=act_id
+        )
+        if p_err:
+            conn.close()
+            return jsonify({"error": p_err[0]}), p_err[1]
     comentarios_param = data.get('comentarios')
     tipo_vinculo_param = data.get('tipo_vinculo')
 
@@ -2101,14 +2228,15 @@ def update_actividad_detalle(act_id):
         if 'hora_inicio' in data and data.get('hora_inicio') is not None
         else (act['hora_inicio'] or '').strip()
     )
-    try:
-        eff_dur = (
-            max(0, int(data.get('duracion_min') or 0))
-            if 'duracion_min' in data and data.get('duracion_min') is not None
-            else max(0, int(act['duracion_min'] or 0))
-        )
-    except (TypeError, ValueError):
-        eff_dur = max(0, int(act['duracion_min'] or 0))
+    has_dur_param = ('duracion_min' in data and data.get('duracion_min') is not None)
+    dur_param = None
+    if has_dur_param:
+        try:
+            dur_param = max(0, int(data.get('duracion_min')))
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify({"error": "duracion_min debe ser numérico"}), 400
+    eff_dur = dur_param if has_dur_param else max(0, int(act['duracion_min'] or 0))
 
     has_hora_fin_update = 0
     resolved_hora_fin = None
@@ -2120,9 +2248,26 @@ def update_actividad_detalle(act_id):
         has_hora_fin_update = 1
         hfin_raw = str(data.get('hora_fin') or '').strip()
         resolved_hora_fin = hfin_raw or calculate_hora_fin(eff_hora_inicio, eff_dur, act['bitacora_fecha'])
-    elif 'hora_inicio' in data or 'duracion_min' in data:
+    elif has_dur_param:
         has_hora_fin_update = 1
         resolved_hora_fin = calculate_hora_fin(eff_hora_inicio, eff_dur, act['bitacora_fecha'])
+    elif 'hora_inicio' in data and data.get('hora_inicio') is not None:
+        old_hi = (act['hora_inicio'] or '').strip()
+        old_hf = (act['hora_fin'] or '').strip()
+        if eff_hora_inicio != old_hi:
+            # Preservar la duración bruta previa (hora_fin - hora_inicio) en lugar de usar la duración neta descontada
+            gross_for_shift = eff_dur
+            if old_hi and old_hf:
+                try:
+                    t1 = datetime.strptime(old_hi, '%H:%M')
+                    t2 = datetime.strptime(old_hf, '%H:%M')
+                    diff_m = int((t2 - t1).total_seconds() // 60)
+                    if diff_m > 0:
+                        gross_for_shift = diff_m
+                except Exception:
+                    pass
+            has_hora_fin_update = 1
+            resolved_hora_fin = calculate_hora_fin(eff_hora_inicio, gross_for_shift, act['bitacora_fecha'])
 
     norm_cliente_param = (
         normalize_client_name(data.get('para_cliente'))
@@ -2151,7 +2296,7 @@ def update_actividad_detalle(act_id):
             data.get('hora_inicio'),
             has_hora_fin_update,
             resolved_hora_fin,
-            data.get('duracion_min'),
+            dur_param,
             data.get('tipo_trabajo'),
             data.get('descripcion'),
             norm_cliente_param,
@@ -2174,7 +2319,7 @@ def update_actividad_detalle(act_id):
             estado = COALESCE(?, estado),
             evidencias = COALESCE(?, evidencias),
             shared_with = COALESCE(?, shared_with),
-            shared_uuid = COALESCE(?, shared_uuid),
+            shared_uuid = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(?, shared_uuid) END,
             comentarios = COALESCE(?, comentarios),
             parent_task_id = CASE WHEN ? = 1 THEN ? ELSE parent_task_id END,
             tipo_vinculo = COALESCE(?, tipo_vinculo),
@@ -2186,13 +2331,14 @@ def update_actividad_detalle(act_id):
         data.get('hora_inicio'),
         has_hora_fin_update,
         resolved_hora_fin,
-        data.get('duracion_min'),
+        dur_param,
         data.get('tipo_trabajo'),
         data.get('descripcion'),
         norm_cliente_param,
         data.get('estado'),
         evidencias_json,
         shared_with_json,
+        1 if clear_shared_uuid else 0,
         eff_shared_uuid,
         comentarios_param,
         has_parent_key,
@@ -2308,6 +2454,7 @@ def get_actividades_pendientes():
               WHERE a_child.parent_task_id = a.id
                 AND COALESCE(a_child.tipo_vinculo, 'continuacion') IN ('', 'continuacion')
                 AND b_child.fecha > b.fecha
+                AND (b_child.user_id = b.user_id OR (b_child.user_id IS NULL AND b.user_id IS NULL))
           )
     '''
     params = []
@@ -2321,6 +2468,9 @@ def get_actividades_pendientes():
             placeholders = ','.join(['?'] * len(leader_teams))
             query += f" AND (b.user_id IN (SELECT id FROM users WHERE team_id IN ({placeholders})) OR b.user_id = ?)"
             params.extend(leader_teams + [current_u['id']])
+        else:
+            query += " AND (b.user_id = ? OR LOWER(b.colaborador) = LOWER(?))"
+            params.extend([current_u['id'], current_u.get('full_name', '')])
 
     if colaborador:
         query += " AND b.colaborador LIKE ?"
@@ -2704,6 +2854,13 @@ def execute_daily_rollover(today_str=None):
     except Exception as e:
         conn.rollback()
         logger.exception("[Rollover] Error en execute_daily_rollover: %s", e)
+        return {
+            "success": False,
+            "error": str(e),
+            "date": today_str,
+            "closed_bitacoras": closed_count,
+            "rolled_activities": rolled_count,
+        }
     finally:
         conn.close()
 
@@ -2750,20 +2907,23 @@ def importar_actividades_pendientes():
     target_uid = int(user_id) if user_id and str(user_id).isdigit() else None
     if target_uid is None:
         owner_row = cursor.execute(
-            "SELECT id FROM users WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?)) OR LOWER(username) = LOWER(TRIM(?)) LIMIT 1",
+            "SELECT id, full_name FROM users WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?)) OR LOWER(username) = LOWER(TRIM(?)) LIMIT 1",
             (colaborador, colaborador),
         ).fetchone()
         target_uid = owner_row['id'] if owner_row else None
+        canonical_colab = owner_row['full_name'] if owner_row else colaborador
+    else:
+        owner_row = cursor.execute("SELECT id, full_name FROM users WHERE id = ?", (target_uid,)).fetchone()
+        canonical_colab = owner_row['full_name'] if owner_row else ''
+
     if target_uid is not None and not user_can_access_owner(current_u, target_uid):
         conn.close()
         return jsonify({"error": "No tienes permiso para consultar pendientes de este colaborador"}), 403
-    if target_uid is None and current_u.get('role') in ('analista', 'operador'):
-        if str(colaborador).strip().lower() not in (
-            str(current_u.get('full_name') or '').strip().lower(),
-            str(current_u.get('username') or '').strip().lower(),
-        ):
+    if target_uid is None:
+        if current_u.get('role') != 'admin':
             conn.close()
             return jsonify({"error": "No tienes permiso para consultar pendientes de este colaborador"}), 403
+        canonical_colab = colaborador
 
     query = '''
         SELECT a.*, b.fecha as fecha_origen,
@@ -2780,7 +2940,7 @@ def importar_actividades_pendientes():
           ), a.duracion_min) AS tiempo_acumulado_min
         FROM actividades a
         JOIN bitacoras b ON a.bitacora_id = b.id
-        WHERE (b.user_id = ? OR LOWER(TRIM(b.colaborador)) = LOWER(TRIM(?)))
+        WHERE (b.user_id = ? OR (b.user_id IS NULL AND LOWER(TRIM(b.colaborador)) = LOWER(TRIM(?))))
           AND b.fecha < ?
           AND a.estado != 'completada'
           AND (a.is_deleted IS NULL OR a.is_deleted = 0)
@@ -2791,10 +2951,11 @@ def importar_actividades_pendientes():
             WHERE a_child.parent_task_id = a.id
               AND COALESCE(a_child.tipo_vinculo, 'continuacion') IN ('', 'continuacion')
               AND b_child.fecha > b.fecha
+              AND (b_child.user_id = b.user_id OR (b_child.user_id IS NULL AND b.user_id IS NULL))
           )
         ORDER BY a.id ASC
     '''
-    tasks = cursor.execute(query, (user_id, colaborador, target_fecha)).fetchall()
+    tasks = cursor.execute(query, (target_uid, canonical_colab or '', target_fecha)).fetchall()
     conn.close()
 
     return jsonify({
@@ -2837,6 +2998,9 @@ def get_actividades_referencias():
             placeholders = ','.join(['?'] * len(leader_teams))
             query += f" AND (b.user_id IN (SELECT id FROM users WHERE team_id IN ({placeholders})) OR b.user_id = ?)"
             params.extend(leader_teams + [current_u['id']])
+        else:
+            query += " AND (b.user_id = ? OR LOWER(b.colaborador) = LOWER(?))"
+            params.extend([current_u['id'], current_u.get('full_name', '')])
 
     if user_id:
         query += " AND (b.user_id = ? OR LOWER(b.colaborador) = LOWER(?))"

@@ -296,43 +296,7 @@ def init_db():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_actividades_stagnant ON actividades(estado, updated_at, last_stagnant_notified_at)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_actividades_creator ON actividades(created_by_user_id)")
 
-    # 4.1.1 Limpieza retroactiva de evidencias duplicadas ya embebidas en el cuerpo HTML de la descripción
-    try:
-        cursor.execute("SELECT id, descripcion, evidencias FROM actividades WHERE evidencias IS NOT NULL AND evidencias != '[]' AND (descripcion LIKE '%<img%' OR descripcion LIKE '%/uploads/%')")
-        dupe_rows = cursor.fetchall()
-        for row in dupe_rows:
-            r_id, r_desc, r_ev_json = row[0], row[1] or '', row[2] or '[]'
-            try:
-                ev_list = json.loads(r_ev_json)
-                if isinstance(ev_list, list) and len(ev_list) > 0:
-                    cleaned = []
-                    modified = False
-                    seen = set()
-                    for ev in ev_list:
-                        if isinstance(ev, dict) and ev.get('url'):
-                            url = ev['url'].strip()
-                            if url in seen:
-                                modified = True
-                                continue
-                            seen.add(url)
-                            fname = os.path.basename(url).split('?')[0]
-                            if (url and url in r_desc) or (fname and fname in r_desc):
-                                modified = True
-                                continue
-                            if '_' in fname:
-                                parts = fname.split('_')
-                                if len(parts) >= 2 and len(parts[0]) == 8 and len(parts[1]) == 6:
-                                    ts_prefix = f"{parts[0]}_{parts[1]}"
-                                    if ts_prefix in r_desc:
-                                        modified = True
-                                        continue
-                        cleaned.append(ev)
-                    if modified:
-                        cursor.execute("UPDATE actividades SET evidencias = ? WHERE id = ?", (json.dumps(cleaned), r_id))
-            except Exception:
-                pass
-    except Exception as e:
-        logger.warning("[DB] Aviso al limpiar duplicados de evidencias: %s", e)
+    # 4.1.1 Limpieza retroactiva de evidencias duplicadas (movida al bloque _run_once más abajo)
 
     # 4.2. Crear tabla buzon_sugerencias y buzon_votos
     cursor.execute('''
@@ -848,6 +812,37 @@ def init_db():
             )
         ''')
 
+    # 7.2.5 Limpieza única retroactiva de evidencias duplicadas embebidas en HTML
+    if _run_once('evidencias_inline_dedup_v1_done'):
+        try:
+            cursor.execute("SELECT id, descripcion, evidencias FROM actividades WHERE evidencias IS NOT NULL AND evidencias != '[]' AND (descripcion LIKE '%<img%' OR descripcion LIKE '%/uploads/%')")
+            for row in cursor.fetchall():
+                r_id, r_desc, r_ev_json = row[0], row[1] or '', row[2] or '[]'
+                try:
+                    ev_list = json.loads(r_ev_json)
+                    if isinstance(ev_list, list) and len(ev_list) > 0:
+                        cleaned = []
+                        modified = False
+                        seen = set()
+                        for ev in ev_list:
+                            if isinstance(ev, dict) and ev.get('url'):
+                                url = ev['url'].strip()
+                                if url in seen:
+                                    modified = True
+                                    continue
+                                seen.add(url)
+                                fname = os.path.basename(url).split('?')[0]
+                                if (url and url in r_desc) or (fname and fname in r_desc):
+                                    modified = True
+                                    continue
+                            cleaned.append(ev)
+                        if modified:
+                            cursor.execute("UPDATE actividades SET evidencias = ? WHERE id = ?", (json.dumps(cleaned), r_id))
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.warning("[DB] Aviso al limpiar duplicados de evidencias: %s", e)
+
     # 7.3 Cifrado en reposo (AES Fernet) único para contraseñas legadas de la bóveda
     if _run_once('vault_encrypt_legacy_v1_done'):
         try:
@@ -857,11 +852,16 @@ def init_db():
                 if psec and not psec.startswith("enc::"):
                     cursor.execute("UPDATE it_credentials SET password_secret = ? WHERE id = ?", (encrypt_vault_secret(psec), cid))
 
-            cursor.execute("SELECT id, password_actual FROM it_platform_users")
+            cursor.execute("SELECT id, password_actual, password_anterior FROM it_platform_users")
             for row in cursor.fetchall():
-                pid, pact = row[0], row[1]
-                if pact and not pact.startswith("enc::"):
-                    cursor.execute("UPDATE it_platform_users SET password_actual = ? WHERE id = ?", (encrypt_vault_secret(pact), pid))
+                pid, pact, pant = row[0], row[1], row[2]
+                new_act = encrypt_vault_secret(pact) if (pact and not pact.startswith("enc::")) else pact
+                new_ant = encrypt_vault_secret(pant) if (pant and not pant.startswith("enc::")) else pant
+                if new_act != pact or new_ant != pant:
+                    cursor.execute(
+                        "UPDATE it_platform_users SET password_actual = ?, password_anterior = ? WHERE id = ?",
+                        (new_act, new_ant, pid),
+                    )
 
             cursor.execute("SELECT id, password FROM quick_links")
             for row in cursor.fetchall():

@@ -2,6 +2,7 @@ import html
 import json
 import logging
 import re
+import sqlite3
 import time
 from flask import Blueprint, request, jsonify, g
 
@@ -179,6 +180,39 @@ def _can_edit_nota(cursor, user, nota_row):
     return False
 
 
+def _can_manage_trashed_nota(cursor, user, nota_row):
+    if not user or not nota_row:
+        return False
+    is_owner = int(nota_row['user_id']) == int(user['id'])
+    if is_owner:
+        return True
+    vis = nota_row['visibilidad'] or 'personal'
+    if vis == 'personal':
+        return False
+    if user.get('role') == 'admin':
+        return True
+    if user.get('role') == 'lider' and vis == 'equipo':
+        leader_teams = _get_leader_team_ids(cursor, user)
+        if nota_row['team_id'] and int(nota_row['team_id']) in leader_teams:
+            return True
+    return False
+
+
+def _resolve_validated_team_id(cursor, user, req_tid, fallback_uid):
+    """Resuelve y valida `team_id` para notas de equipo; bloquea inyección entre equipos."""
+    if req_tid is not None and str(req_tid).strip() != '':
+        if not str(req_tid).isdigit():
+            return None, ("team_id inválido", 400)
+        tid = int(req_tid)
+        if user.get('role') != 'admin':
+            allowed = _get_leader_team_ids(cursor, user)
+            if tid not in allowed:
+                return None, ("No tienes permiso para asignar notas a otro equipo", 403)
+        return tid, None
+    u_row = cursor.execute("SELECT team_id FROM users WHERE id = ?", (fallback_uid,)).fetchone()
+    return (u_row['team_id'] if u_row else None), None
+
+
 def _fetch_nota_links_summary(cursor, nota_ids):
     if not nota_ids:
         return {}
@@ -351,12 +385,10 @@ def handle_notas():
 
         team_id = None
         if visibilidad == 'equipo':
-            req_tid = data.get('team_id')
-            if req_tid and str(req_tid).isdigit():
-                team_id = int(req_tid)
-            else:
-                u_row = cursor.execute("SELECT team_id FROM users WHERE id = ?", (uid,)).fetchone()
-                team_id = u_row['team_id'] if u_row else None
+            team_id, tid_err = _resolve_validated_team_id(cursor, user, data.get('team_id'), uid)
+            if tid_err:
+                conn.close()
+                return jsonify({"error": tid_err[0]}), tid_err[1]
 
         cursor.execute(
             '''
@@ -427,7 +459,8 @@ def handle_notas():
     params = []
 
     if estado_filter == 'papelera':
-        where_sql += " AND n.is_deleted = 1"
+        where_sql += " AND n.is_deleted = 1 AND (n.user_id = ? OR (? = 'admin' AND n.visibilidad != 'personal') OR (? = 'lider' AND n.visibilidad = 'equipo' AND n.team_id IN (SELECT id FROM teams WHERE lider_id = ? OR id = ?)))"
+        params.extend([uid, user.get('role') or '', user.get('role') or '', uid, user.get('team_id')])
     else:
         where_sql += " AND (n.is_deleted IS NULL OR n.is_deleted = 0)"
         if estado_filter == 'archivada':
@@ -537,7 +570,11 @@ def handle_nota_detail(nota_id):
         return jsonify({"error": "Nota no encontrada"}), 404
 
     if request.method == 'GET':
-        if not _can_read_nota(cursor, user, nota):
+        if nota['is_deleted']:
+            if not _can_manage_trashed_nota(cursor, user, nota):
+                conn.close()
+                return jsonify({"error": "No tienes permiso para ver esta nota en papelera"}), 403
+        elif not _can_read_nota(cursor, user, nota):
             conn.close()
             return jsonify({"error": "No tienes permiso para ver esta nota"}), 403
         formatted = _format_nota(cursor, nota, include_activities=True)
@@ -617,20 +654,36 @@ def handle_nota_detail(nota_id):
             params.append(fr)
 
         # Solo el propietario (o admin en nota de equipo) cambia visibilidad y compartición
-        if 'visibilidad' in data and (is_owner or (user.get('role') == 'admin' and nota['visibilidad'] == 'equipo')):
+        effective_vis = nota['visibilidad'] or 'personal'
+        can_change_vis = is_owner or (user.get('role') == 'admin' and nota['visibilidad'] == 'equipo')
+        if 'visibilidad' in data and can_change_vis:
             vis = str(data.get('visibilidad') or 'personal').strip().lower()
             if vis in VALID_VISIBILIDAD:
+                effective_vis = vis
                 updates.append("visibilidad = ?")
                 params.append(vis)
                 if vis == 'equipo':
-                    u_row = cursor.execute("SELECT team_id FROM users WHERE id = ?", (nota['user_id'],)).fetchone()
+                    resolved_tid, tid_err = _resolve_validated_team_id(cursor, user, data.get('team_id'), nota['user_id'])
+                    if tid_err:
+                        conn.close()
+                        return jsonify({"error": tid_err[0]}), tid_err[1]
                     updates.append("team_id = ?")
-                    params.append(u_row['team_id'] if u_row else None)
-                elif vis == 'personal':
-                    updates.append("shared_with = ?")
-                    params.append('[]')
+                    params.append(resolved_tid)
+                elif 'team_id' in data:
+                    updates.append("team_id = NULL")
+        elif 'team_id' in data and effective_vis == 'equipo' and can_change_vis:
+            resolved_tid, tid_err = _resolve_validated_team_id(cursor, user, data.get('team_id'), nota['user_id'])
+            if tid_err:
+                conn.close()
+                return jsonify({"error": tid_err[0]}), tid_err[1]
+            updates.append("team_id = ?")
+            params.append(resolved_tid)
 
-        if 'shared_with' in data and is_owner:
+        if effective_vis != 'compartida':
+            if 'visibilidad' in data and can_change_vis:
+                updates.append("shared_with = ?")
+                params.append('[]')
+        elif 'shared_with' in data and is_owner:
             sw = _normalize_shared_with(data.get('shared_with'), nota['user_id'])
             updates.append("shared_with = ?")
             params.append(json.dumps(sw))
@@ -685,7 +738,7 @@ def restaurar_nota(nota_id):
     if not nota:
         conn.close()
         return jsonify({"error": "Nota no encontrada"}), 404
-    if not _can_edit_nota(cursor, user, nota):
+    if not _can_manage_trashed_nota(cursor, user, nota):
         conn.close()
         return jsonify({"error": "Sin permiso para restaurar esta nota"}), 403
 
@@ -960,17 +1013,28 @@ def convertir_nota_en_actividad(nota_id):
     if b_row:
         bitacora_id = b_row['id']
     else:
-        cursor.execute(
-            '''
-            INSERT INTO bitacoras (
-                user_id, fecha, hora_inicio, colaborador, area, pendientes,
-                necesita_apoyo, prioridad_siguiente, tiempo_total_min, estado,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, '', 'No', '', 0, 'generada', ?, ?)
-            ''',
-            (target_uid, fecha, get_default_hora_inicio(cursor), target_name, target_area, now_peru, now_peru),
-        )
-        bitacora_id = cursor.lastrowid
+        try:
+            cursor.execute(
+                '''
+                INSERT INTO bitacoras (
+                    user_id, fecha, hora_inicio, colaborador, area, pendientes,
+                    necesita_apoyo, prioridad_siguiente, tiempo_total_min, estado,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, '', 'No', '', 0, 'generada', ?, ?)
+                ''',
+                (target_uid, fecha, get_default_hora_inicio(cursor), target_name, target_area, now_peru, now_peru),
+            )
+            bitacora_id = cursor.lastrowid
+        except sqlite3.IntegrityError:
+            b_row = cursor.execute(
+                "SELECT id FROM bitacoras WHERE user_id = ? AND fecha = ? ORDER BY id ASC LIMIT 1",
+                (target_uid, fecha),
+            ).fetchone()
+            if not b_row:
+                conn.rollback()
+                conn.close()
+                raise
+            bitacora_id = b_row['id']
 
     next_orden = cursor.execute(
         "SELECT COALESCE(MAX(orden), -1) + 1 FROM actividades WHERE bitacora_id = ? AND (is_deleted IS NULL OR is_deleted = 0)",
@@ -1104,12 +1168,10 @@ def convertir_actividad_en_nota(act_id):
 
     team_id = None
     if visibilidad == 'equipo':
-        req_tid = data.get('team_id')
-        if req_tid and str(req_tid).isdigit():
-            team_id = int(req_tid)
-        else:
-            u_row = cursor.execute("SELECT team_id FROM users WHERE id = ?", (owner_uid,)).fetchone()
-            team_id = u_row['team_id'] if u_row else None
+        team_id, tid_err = _resolve_validated_team_id(cursor, user, data.get('team_id'), owner_uid)
+        if tid_err:
+            conn.close()
+            return jsonify({"error": tid_err[0]}), tid_err[1]
 
     if visibilidad == 'compartida':
         sw_source = data.get('shared_with') if 'shared_with' in data else _parse_json_list(act['shared_with'])

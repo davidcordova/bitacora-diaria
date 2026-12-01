@@ -523,20 +523,34 @@ def mark_lineage_rollover_dismissed(cursor, act_ids):
     ancestors = set()
     for sid in seed_ids:
         cur = cursor.execute(
-            "SELECT id, parent_task_id, tipo_vinculo FROM actividades WHERE id = ?",
+            '''
+            SELECT a.id, a.parent_task_id, a.tipo_vinculo, b.user_id
+            FROM actividades a
+            JOIN bitacoras b ON a.bitacora_id = b.id
+            WHERE a.id = ?
+            ''',
             (sid,),
         ).fetchone()
+        seed_owner = cur['user_id'] if cur else None
         depth = 0
         while cur and cur['parent_task_id'] and _is_continuation_link(cur['tipo_vinculo']) and depth < 40:
             depth += 1
             pid = cur['parent_task_id']
             if pid in ancestors or pid == sid:
                 break
-            ancestors.add(pid)
-            cur = cursor.execute(
-                "SELECT id, parent_task_id, tipo_vinculo FROM actividades WHERE id = ?",
+            nxt = cursor.execute(
+                '''
+                SELECT a.id, a.parent_task_id, a.tipo_vinculo, b.user_id
+                FROM actividades a
+                JOIN bitacoras b ON a.bitacora_id = b.id
+                WHERE a.id = ?
+                ''',
                 (pid,),
             ).fetchone()
+            if not nxt or nxt['user_id'] != seed_owner:
+                break
+            ancestors.add(pid)
+            cur = nxt
 
     if ancestors:
         ph = ','.join(['?'] * len(ancestors))

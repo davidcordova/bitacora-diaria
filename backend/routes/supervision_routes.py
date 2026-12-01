@@ -59,7 +59,7 @@ def get_equipo_actividades_en_vivo():
     rows = cursor.execute(query, params).fetchall()
     users_map = {u['id']: u['full_name'] for u in cursor.execute("SELECT id, full_name FROM users").fetchall()}
 
-    feed = [format_actividad_dict(r, users_map) for r in rows]
+    feed = [format_actividad_dict(r, users_map, fecha=fecha) for r in rows]
     conn.close()
 
     return jsonify({
@@ -82,6 +82,7 @@ def get_dashboard_stats():
     conn = get_db()
     cursor = conn.cursor()
 
+    team_ids_filter = None
     if requesting_user_id:
         req_u = cursor.execute("SELECT id, role, team_id FROM users WHERE id = ?", (requesting_user_id,)).fetchone()
         if req_u:
@@ -91,21 +92,31 @@ def get_dashboard_stats():
             elif req_u['role'] == 'lider':
                 leader_teams = [r['id'] for r in cursor.execute("SELECT id FROM teams WHERE lider_id = ? OR id = ?", (req_u['id'], req_u['team_id'])).fetchall()]
                 if team_id:
-                    if not (str(team_id).isdigit() and int(team_id) in leader_teams):
-                        team_id = leader_teams[0] if leader_teams else -1
+                    if str(team_id).isdigit() and int(team_id) in leader_teams:
+                        team_ids_filter = [int(team_id)]
+                    elif leader_teams:
+                        team_ids_filter = leader_teams
+                    else:
+                        user_id = req_u['id']
+                        team_id = None
                 elif leader_teams:
-                    team_id = leader_teams[0]
-                elif req_u['team_id']:
-                    team_id = req_u['team_id']
+                    team_ids_filter = leader_teams
+                else:
+                    user_id = req_u['id']
+                    team_id = None
                 if user_id and str(user_id).isdigit() and int(user_id) != int(req_u['id']):
                     target_u = cursor.execute("SELECT team_id FROM users WHERE id = ?", (int(user_id),)).fetchone()
-                    if not target_u or target_u['team_id'] not in leader_teams:
+                    if not target_u or not leader_teams or target_u['team_id'] not in leader_teams:
                         user_id = req_u['id']
 
     base_filter = "WHERE 1=1"
     params = []
 
-    if team_id:
+    if team_ids_filter:
+        ph = ','.join(['?'] * len(team_ids_filter))
+        base_filter += f" AND (u.team_id IN ({ph}) OR EXISTS (SELECT 1 FROM teams tl WHERE tl.id IN ({ph}) AND tl.lider_id = u.id))"
+        params.extend(team_ids_filter + team_ids_filter)
+    elif team_id:
         base_filter += " AND (u.team_id = ? OR EXISTS (SELECT 1 FROM teams tl WHERE tl.id = ? AND tl.lider_id = u.id))"
         params.extend([team_id, team_id])
     if user_id:

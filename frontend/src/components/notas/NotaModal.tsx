@@ -86,7 +86,8 @@ export const NotaModal: React.FC<NotaModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
-    api.getClientesSugerencias().then(setClientSuggestions).catch(() => {});
+    let cancelled = false;
+    api.getClientesSugerencias().then((list) => { if (!cancelled) setClientSuggestions(list); }).catch(() => {});
 
     if (notaToEdit) {
       setTitulo(notaToEdit.titulo || '');
@@ -106,8 +107,9 @@ export const NotaModal: React.FC<NotaModalProps> = ({
       api
         .getNotaById(notaToEdit.id)
         .then((full) => {
+          if (cancelled) return;
           setLinkedActivities(full.actividades_vinculadas || []);
-          setChecklist(full.checklist_json || []);
+          setChecklist((prev) => (prev.length === (notaToEdit.checklist_json || []).length ? (full.checklist_json || []) : prev));
         })
         .catch(() => {});
     } else {
@@ -135,6 +137,9 @@ export const NotaModal: React.FC<NotaModalProps> = ({
     setShowActPicker(false);
     setActSearch('');
     setErrorMsg(null);
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, notaToEdit, initialTemplate]);
 
   const loadActRefs = async (q = '') => {

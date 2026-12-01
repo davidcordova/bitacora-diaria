@@ -33,6 +33,7 @@ import {
   Bug,
 } from 'lucide-react';
 import { Sugerencia, User, CategoriaSugerencia, ImpactoSugerencia, EstadoSugerencia, Evidencia } from '../types';
+import { isSafeResourceUrl } from '../utils/urlSafety';
 import { api } from '../services/api';
 import { EmptyState } from './EmptyState';
 import { confirmDialog } from './DialogHost';
@@ -735,24 +736,26 @@ export const BuzonView: React.FC<BuzonViewProps> = ({ currentUser, onShowToast }
                       </div>
                       <div className="flex flex-wrap gap-2.5">
                         {sug.evidencias.map((ev, evIdx) => {
+                          const safeUrl = isSafeResourceUrl(ev.url) ? ev.url : '';
                           const isImg = isImageFile(ev.url) || isImageFile(ev.nombre);
                           return (
                             <div
                               key={evIdx}
                               className="group/ev relative flex items-center gap-2 p-1.5 pr-3 rounded-xl bg-slate-50 dark:bg-[#1A1E29] border border-slate-200 dark:border-white/10 hover:border-sky-500/40 hover:bg-sky-50/40 dark:hover:bg-sky-500/10 transition-colors cursor-pointer max-w-xs"
                               onClick={() => {
+                                if (!safeUrl) return;
                                 if (isImg) {
                                   setPreviewEvidencia(ev);
                                 } else {
-                                  window.open(ev.url, '_blank');
+                                  window.open(safeUrl, '_blank', 'noopener,noreferrer');
                                 }
                               }}
                               title={ev.nombre}
                             >
-                              {isImg ? (
+                              {isImg && safeUrl ? (
                                 <div className="w-10 h-10 rounded-lg overflow-hidden bg-slate-200 dark:bg-slate-800 shrink-0 border border-slate-300 dark:border-slate-700 relative">
                                   <img
-                                    src={ev.url}
+                                    src={safeUrl}
                                     alt={ev.nombre}
                                     className="w-full h-full object-cover group-hover/ev:scale-105 transition-transform"
                                   />
@@ -1128,19 +1131,21 @@ export const BuzonView: React.FC<BuzonViewProps> = ({ currentUser, onShowToast }
                   </div>
                   <div className="flex flex-wrap gap-2">
                     {respondModalSug.evidencias.map((ev, evIdx) => {
+                      const safeUrl = isSafeResourceUrl(ev.url) ? ev.url : '';
                       const isImg = isImageFile(ev.url) || isImageFile(ev.nombre);
                       return (
                         <div
                           key={evIdx}
                           onClick={() => {
+                            if (!safeUrl) return;
                             if (isImg) setPreviewEvidencia(ev);
-                            else window.open(ev.url, '_blank');
+                            else window.open(safeUrl, '_blank', 'noopener,noreferrer');
                           }}
                           className="flex items-center gap-1.5 p-1.5 px-2.5 rounded-lg bg-white dark:bg-white/[0.05] border border-slate-200 dark:border-white/10 text-xs cursor-pointer hover:border-sky-500 transition-colors"
                           title="Clic para ver o descargar"
                         >
-                          {isImg ? (
-                            <img src={ev.url} alt={ev.nombre} className="w-5 h-5 rounded object-cover" />
+                          {isImg && safeUrl ? (
+                            <img src={safeUrl} alt={ev.nombre} className="w-5 h-5 rounded object-cover" />
                           ) : (
                             <FileText className="w-4 h-4 text-slate-500" />
                           )}
@@ -1228,16 +1233,18 @@ export const BuzonView: React.FC<BuzonViewProps> = ({ currentUser, onShowToast }
                 )}
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                <a
-                  href={previewEvidencia.url}
-                  download={previewEvidencia.nombre}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors flex items-center justify-center"
-                  title="Abrir imagen original / descargar"
-                >
-                  <Download className="w-4 h-4" />
-                </a>
+                {isSafeResourceUrl(previewEvidencia.url) && (
+                  <a
+                    href={previewEvidencia.url}
+                    download={previewEvidencia.nombre}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors flex items-center justify-center"
+                    title="Abrir imagen original / descargar"
+                  >
+                    <Download className="w-4 h-4" />
+                  </a>
+                )}
                 <button
                   type="button"
                   onClick={() => setPreviewEvidencia(null)}

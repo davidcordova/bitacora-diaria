@@ -101,12 +101,6 @@ def sanitize_evidencias(evidencias_input, descripcion):
         filename = os.path.basename(url).split('?')[0]
         if (url and url in desc) or (filename and filename in desc):
             continue
-        if '_' in filename:
-            parts = filename.split('_')
-            if len(parts) >= 2 and len(parts[0]) == 8 and len(parts[1]) == 6:
-                ts_prefix = f"{parts[0]}_{parts[1]}"
-                if ts_prefix in desc:
-                    continue
         cleaned.append(ev)
     return cleaned
 
@@ -211,8 +205,9 @@ def attach_linked_notes_to_activities(cursor, activities, acting_user=None):
 
     acting_uid = int(acting_user['id']) if acting_user and acting_user.get('id') else None
     acting_role = acting_user.get('role') if acting_user else None
+    is_mcp_actor = bool(acting_user and acting_user.get('is_mcp'))
     allowed_team_ids = set()
-    if acting_uid:
+    if acting_uid and not is_mcp_actor:
         for t in cursor.execute(
             "SELECT id FROM teams WHERE lider_id = ? OR id = ?",
             (acting_uid, acting_user.get('team_id')),
@@ -244,8 +239,11 @@ def attach_linked_notes_to_activities(cursor, activities, acting_user=None):
             vis = r['visibilidad'] or 'personal'
             owner_id = int(r['user_id'])
             can_see = False
-            if acting_uid is None:
-                can_see = (vis != 'personal')
+            if is_mcp_actor:
+                # El agente MCP solo ve notas de visibilidad 'equipo', jamás 'personal' ni 'compartida'
+                can_see = (vis == 'equipo')
+            elif acting_uid is None:
+                can_see = (vis == 'equipo')
             elif vis == 'personal':
                 can_see = (owner_id == acting_uid)
             elif owner_id == acting_uid:
@@ -314,6 +312,17 @@ def _sync_note_activity_links(cursor, act_id, acting_user, nota_ids=None, source
             return acting_user.get('role') == 'admin' or (n_row['team_id'] and int(n_row['team_id']) in leader_teams)
         return False
 
+    def _nota_readable(n_row):
+        if _nota_editable(n_row):
+            return True
+        if not n_row:
+            return False
+        if (n_row['visibilidad'] or 'personal') == 'equipo':
+            owner_row = cursor.execute("SELECT team_id FROM users WHERE id = ?", (int(n_row['user_id']),)).fetchone()
+            if owner_row and owner_row['team_id'] and int(owner_row['team_id']) in leader_teams:
+                return True
+        return False
+
     targets = []
     if source_nota_id and str(source_nota_id).isdigit():
         targets.append((int(source_nota_id), tipo_relacion or 'origen', source_checklist_item_id))
@@ -347,8 +356,9 @@ def _sync_note_activity_links(cursor, act_id, acting_user, nota_ids=None, source
         ).fetchone()
         if not n_row:
             continue
-        # Para source_nota_id permitir lectura (ej. nota de equipo o compartida que se convierte en actividad)
-        if not (_nota_editable(n_row) or (rel == 'origen' and (n_row['visibilidad'] != 'personal' or int(n_row['user_id']) == uid))):
+        is_editable = _nota_editable(n_row)
+        # Para source_nota_id ('origen') permitir lectura autorizada (mismo equipo o compartida explícitamente)
+        if not (is_editable or (rel == 'origen' and _nota_readable(n_row))):
             continue
         cursor.execute(
             '''
@@ -360,7 +370,7 @@ def _sync_note_activity_links(cursor, act_id, acting_user, nota_ids=None, source
             ''',
             (nid_int, act_id, rel, chk_id, uid, now_peru),
         )
-        if chk_id:
+        if chk_id and is_editable:
             try:
                 chk_list = json.loads(n_row['checklist_json'] or '[]')
                 if isinstance(chk_list, list):
@@ -443,6 +453,7 @@ def check_and_notify_stagnant_activities(user_id=None, cursor=None, conn=None):
               WHERE a_child.parent_task_id = a.id
                 AND COALESCE(a_child.tipo_vinculo, 'continuacion') IN ('', 'continuacion')
                 AND b_child.fecha > b.fecha
+                AND (b_child.user_id = b.user_id OR (b_child.user_id IS NULL AND b.user_id IS NULL))
           )
     '''
     params = []

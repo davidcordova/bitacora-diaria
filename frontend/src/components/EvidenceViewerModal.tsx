@@ -11,6 +11,7 @@ import {
 import { Evidencia } from '../types';
 import { confirmDialog } from './DialogHost';
 import { useModalBehavior } from '../hooks/useModalBehavior';
+import { isSafeResourceUrl } from '../utils/urlSafety';
 
 interface EvidenceViewerModalProps {
   isOpen: boolean;
@@ -48,8 +49,10 @@ export const EvidenceViewerModal: React.FC<EvidenceViewerModalProps> = ({
   if (!isOpen || evidencias.length === 0) return null;
 
   const current = evidencias[currentIndex] || evidencias[0];
-  const isImage = current.tipo?.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(current.nombre);
-  const isPdf = current.tipo?.includes('pdf') || current.nombre.toLowerCase().endsWith('.pdf');
+  const currentName = current?.nombre || '';
+  const currentSafeUrl = isSafeResourceUrl(current?.url) ? current.url : '';
+  const isImage = current?.tipo?.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(currentName);
+  const isPdf = current?.tipo?.includes('pdf') || currentName.toLowerCase().endsWith('.pdf');
 
   const handlePrev = () => {
     setCurrentIndex((prev) => (prev > 0 ? prev - 1 : evidencias.length - 1));
@@ -103,17 +106,19 @@ export const EvidenceViewerModal: React.FC<EvidenceViewerModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            <a
-              href={current.url}
-              download={current.nombre}
-              target="_blank"
-              rel="noreferrer"
-              className="px-3.5 py-1.5 rounded-full text-xs font-semibold text-slate-300 bg-[#1E222D] hover:bg-[#232836] hover:text-sky-500 border border-white/10 transition flex items-center gap-1.5"
-              title="Descargar o abrir en pestaña nueva"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Descargar</span>
-            </a>
+            {currentSafeUrl && (
+              <a
+                href={currentSafeUrl}
+                download={currentName}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3.5 py-1.5 rounded-full text-xs font-semibold text-slate-300 bg-[#1E222D] hover:bg-[#232836] hover:text-sky-500 border border-white/10 transition flex items-center gap-1.5"
+                title="Descargar o abrir en pestaña nueva"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Descargar</span>
+              </a>
+            )}
             {onDelete && current.id && (
               <button
                 type="button"
@@ -147,17 +152,22 @@ export const EvidenceViewerModal: React.FC<EvidenceViewerModalProps> = ({
 
         {/* Modal Body / Preview */}
         <div className="relative flex-1 bg-black/60 flex items-center justify-center p-3 sm:p-4 min-h-0 max-h-[calc(100dvh-7rem)] overflow-auto select-none">
-          {isImage ? (
+          {!currentSafeUrl ? (
+            <div className="text-center p-8 bg-[#1E222D] rounded-2xl border border-white/10 max-w-sm">
+              <p className="text-white font-medium text-sm mb-1">{currentName || 'Archivo'}</p>
+              <p className="text-xs text-rose-400">La URL del archivo adjunto no es válida o no es segura para visualizar.</p>
+            </div>
+          ) : isImage ? (
             <img
-              src={current.url}
-              alt={current.nombre}
+              src={currentSafeUrl}
+              alt={currentName}
               className="max-w-full max-h-[64vh] object-contain rounded-xl shadow-lg border border-white/10"
             />
           ) : isPdf ? (
             <div className="w-full h-full min-h-[500px] flex flex-col items-center justify-center">
               <iframe
-                src={`${current.url}#toolbar=0`}
-                title={current.nombre}
+                src={`${currentSafeUrl}#toolbar=0`}
+                title={currentName}
                 className="w-full h-[55vh] rounded-xl border border-white/10 bg-white"
               />
             </div>
@@ -166,12 +176,12 @@ export const EvidenceViewerModal: React.FC<EvidenceViewerModalProps> = ({
               <div className="mb-3 flex justify-center text-slate-400">
                 <FileText className="w-12 h-12" />
               </div>
-              <p className="text-white font-medium text-sm mb-1">{current.nombre}</p>
+              <p className="text-white font-medium text-sm mb-1">{currentName}</p>
               <p className="text-xs text-slate-400 mb-4">{formatSize(current.tamano)} • Documento</p>
               <a
-                href={current.url}
+                href={currentSafeUrl}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="inline-flex items-center gap-2 px-5 py-2.5 bg-sky-600 hover:bg-sky-700 text-white rounded-full text-xs font-bold shadow-lg shadow-sky-600/15 transition"
               >
                 Abrir Archivo

@@ -46,18 +46,20 @@ def _forward_to_remote(mcp_url, api_key, message):
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:
         err_body = e.read().decode('utf-8', errors='replace')
+        msg_id = message.get('id') if isinstance(message, dict) else None
         return {
             'jsonrpc': '2.0',
-            'id': message.get('id'),
+            'id': msg_id,
             'error': {
                 'code': -32000,
                 'message': f'Remote MCP HTTP {e.code}: {err_body}',
             },
         }
     except Exception as e:
+        msg_id = message.get('id') if isinstance(message, dict) else None
         return {
             'jsonrpc': '2.0',
-            'id': message.get('id'),
+            'id': msg_id,
             'error': {
                 'code': -32603,
                 'message': f'Remote MCP connection error: {str(e)}',
@@ -106,7 +108,11 @@ def main():
                     'is_mcp': True,
                     'mcp_mode': os.environ.get('BITACORA_MCP_MODE', 'read_only'),
                 }
-                resp = handle_local(msg)
+                if isinstance(msg, list):
+                    batch_res = [r for r in (handle_local(item) for item in msg) if r is not None]
+                    resp = batch_res if batch_res else None
+                else:
+                    resp = handle_local(msg)
 
         if resp is not None:
             sys.stdout.write(json.dumps(resp, ensure_ascii=False) + '\n')

@@ -25,8 +25,10 @@ interface PapeleraModalProps {
   isOpen: boolean;
   onClose: () => void;
   onActivityRestored?: (actividad: any, bitacoraFecha?: string) => void;
+  onPapeleraChanged?: () => void;
   currentBitacoraFecha?: string;
   currentBitacoraId?: number;
+  currentBitacoraUserId?: number | null;
 }
 
 export const PapeleraModal: React.FC<PapeleraModalProps> = ({
@@ -34,8 +36,10 @@ export const PapeleraModal: React.FC<PapeleraModalProps> = ({
   isOpen,
   onClose,
   onActivityRestored,
+  onPapeleraChanged,
   currentBitacoraFecha,
   currentBitacoraId,
+  currentBitacoraUserId,
 }) => {
   useModalBehavior(isOpen, onClose);
   const [items, setItems] = useState<ActividadPapelera[]>([]);
@@ -67,15 +71,24 @@ export const PapeleraModal: React.FC<PapeleraModalProps> = ({
     }
   }, [isOpen]);
 
+  const effectiveOwnerId = currentBitacoraUserId ?? currentUser?.id;
+
+  const isOwnBitacoraItem = (act: ActividadPapelera) => {
+    if (!currentBitacoraId) return false;
+    if (act.bitacora_user_id == null || effectiveOwnerId == null) return false;
+    return Number(act.bitacora_user_id) === Number(effectiveOwnerId);
+  };
+
   const handleRestaurar = async (act: ActividadPapelera, restoreToToday = false) => {
     if (!act.id) return;
+    const canRestoreToCurrent = restoreToToday && isOwnBitacoraItem(act) && Boolean(currentBitacoraFecha);
     setActionLoadingId(act.id);
     try {
-      const targetPayload = restoreToToday && currentBitacoraFecha
+      const targetPayload = canRestoreToCurrent
         ? {
             target_fecha: currentBitacoraFecha,
             target_bitacora_id: currentBitacoraId,
-            target_user_id: currentUser?.id,
+            target_user_id: effectiveOwnerId,
           }
         : undefined;
 
@@ -88,15 +101,16 @@ export const PapeleraModal: React.FC<PapeleraModalProps> = ({
         deleted_at: undefined,
       };
 
-      const restoredFecha = res.bitacora_fecha || (restoreToToday ? currentBitacoraFecha : act.bitacora_fecha);
+      const restoredFecha = res.bitacora_fecha || (canRestoreToCurrent ? currentBitacoraFecha : act.bitacora_fecha);
 
       setFeedbackMsg({
-        text: `"${stripHtml(act.descripcion).slice(0, 30)}..." restaurada con éxito${
-          restoreToToday ? ' en tus actividades de hoy' : (restoredFecha ? ` en fecha ${restoredFecha}` : '')
+        text: `"${stripHtml(act.descripcion || '').slice(0, 30)}..." restaurada con éxito${
+          canRestoreToCurrent ? ' en la bitácora actual' : (restoredFecha ? ` en fecha ${restoredFecha}` : '')
         }.`,
         type: 'success',
       });
 
+      onPapeleraChanged?.();
       if (onActivityRestored) {
         onActivityRestored(restoredAct, restoredFecha);
       }
@@ -119,6 +133,7 @@ export const PapeleraModal: React.FC<PapeleraModalProps> = ({
     try {
       await api.eliminarDefinitivoActividad(act.id);
       setItems((prev) => prev.filter((item) => item.id !== act.id));
+      onPapeleraChanged?.();
       setFeedbackMsg({
         text: 'Actividad eliminada permanentemente.',
         type: 'success',
@@ -140,6 +155,7 @@ export const PapeleraModal: React.FC<PapeleraModalProps> = ({
       await api.vaciarPapelera(currentUser.id, currentUser.role);
       setItems([]);
       setConfirmVaciar(false);
+      onPapeleraChanged?.();
       setFeedbackMsg({
         text: 'Se han purgado definitivamente todas las actividades en papelera.',
         type: 'success',
@@ -157,11 +173,11 @@ export const PapeleraModal: React.FC<PapeleraModalProps> = ({
   const filteredItems = items.filter((item) => {
     const q = searchQuery.toLowerCase();
     return (
-      item.descripcion.toLowerCase().includes(q) ||
-      (item.colaborador && item.colaborador.toLowerCase().includes(q)) ||
-      (item.bitacora_colaborador && item.bitacora_colaborador.toLowerCase().includes(q)) ||
-      (item.para_cliente && item.para_cliente.toLowerCase().includes(q)) ||
-      (item.tipo_trabajo && item.tipo_trabajo.toLowerCase().includes(q))
+      (item.descripcion || '').toLowerCase().includes(q) ||
+      (item.colaborador || '').toLowerCase().includes(q) ||
+      (item.bitacora_colaborador || '').toLowerCase().includes(q) ||
+      (item.para_cliente || '').toLowerCase().includes(q) ||
+      (item.tipo_trabajo || '').toLowerCase().includes(q)
     );
   });
 
@@ -392,16 +408,16 @@ export const PapeleraModal: React.FC<PapeleraModalProps> = ({
 
                   {/* Actions */}
                   <div className="flex items-center gap-2 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100 dark:border-white/[0.08]">
-                    {currentBitacoraFecha && act.bitacora_fecha && act.bitacora_fecha !== currentBitacoraFecha ? (
+                    {isOwnBitacoraItem(act) && currentBitacoraFecha && act.bitacora_fecha && act.bitacora_fecha !== currentBitacoraFecha ? (
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <button
                           onClick={() => handleRestaurar(act, true)}
                           disabled={actionLoadingId === act.id}
                           className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-xl bg-sky-500/10 hover:bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-500/40 transition-colors cursor-pointer min-h-[36px]"
-                          title="Restaurar y traer esta actividad a mis actividades de hoy"
+                          title="Restaurar y traer esta actividad a la jornada actual"
                         >
                           <RotateCcw className={`w-3.5 h-3.5 ${actionLoadingId === act.id ? 'animate-spin' : ''}`} />
-                          <span>A mi día de hoy</span>
+                          <span>A esta jornada</span>
                         </button>
 
                         <button
@@ -415,10 +431,14 @@ export const PapeleraModal: React.FC<PapeleraModalProps> = ({
                       </div>
                     ) : (
                       <button
-                        onClick={() => handleRestaurar(act, true)}
+                        onClick={() => handleRestaurar(act, isOwnBitacoraItem(act) && act.bitacora_fecha === currentBitacoraFecha)}
                         disabled={actionLoadingId === act.id}
                         className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800/60 transition-colors shadow-2xs disabled:opacity-50 cursor-pointer min-h-[38px]"
-                        title="Restaurar actividad a tus actividades activas"
+                        title={
+                          isOwnBitacoraItem(act)
+                            ? 'Restaurar actividad a la bitácora correspondiente'
+                            : 'Restaurar en la bitácora original del colaborador'
+                        }
                       >
                         <RotateCcw className={`w-3.5 h-3.5 ${actionLoadingId === act.id ? 'animate-spin' : ''}`} />
                         <span>Restaurar</span>

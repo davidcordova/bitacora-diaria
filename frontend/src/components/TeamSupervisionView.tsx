@@ -115,6 +115,7 @@ export const TeamSupervisionView: React.FC<TeamSupervisionViewProps> = ({ curren
   const [lastRefreshTime, setLastRefreshTime] = useState<Date>(new Date());
   const [feedSearch, setFeedSearch] = useState('');
   const [feedStatusFilter, setFeedStatusFilter] = useState<'all' | 'en_revision'>('all');
+  const loadSeqRef = useRef(0);
 
   const todayStr = useMemo(() => getTodayLocalDateStr(), []);
   const yesterdayStr = useMemo(() => getYesterdayLocalDateStr(), []);
@@ -178,6 +179,7 @@ export const TeamSupervisionView: React.FC<TeamSupervisionViewProps> = ({ curren
 
   // Load bitacoras and live activities for all members in the accessible teams
   const loadAllTeamData = async (silent: boolean | unknown = false) => {
+    const seq = ++loadSeqRef.current;
     const isSilent = silent === true;
     if (!isSilent) setLoading(true);
     try {
@@ -191,9 +193,10 @@ export const TeamSupervisionView: React.FC<TeamSupervisionViewProps> = ({ curren
           total: 0,
         })),
       ]);
+      if (seq !== loadSeqRef.current) return;
 
       // Filter bitacoras that belong to accessible members
-      const memberNames = new Set(allMembers.map((m) => m.full_name.toLowerCase()));
+      const memberNames = new Set(allMembers.map((m) => (m.full_name || '').toLowerCase()).filter(Boolean));
       const memberUsernames = new Set(allMembers.map((m) => (m.username || '').toLowerCase()).filter(Boolean));
       const memberIds = new Set(allMembers.map((m) => m.id));
 
@@ -208,9 +211,11 @@ export const TeamSupervisionView: React.FC<TeamSupervisionViewProps> = ({ curren
       setLiveActivities(liveRes.actividades || []);
       setLastRefreshTime(new Date());
     } catch (e) {
-      console.error('Error fetching team bitacoras', e);
+      if (seq === loadSeqRef.current) {
+        console.error('Error fetching team bitacoras', e);
+      }
     } finally {
-      if (!isSilent) setLoading(false);
+      if (!isSilent && seq === loadSeqRef.current) setLoading(false);
     }
   };
 
@@ -260,8 +265,8 @@ export const TeamSupervisionView: React.FC<TeamSupervisionViewProps> = ({ curren
       const memberLogs = teamBitacoras.filter(
         (b) =>
           b.user_id === member.id ||
-          b.colaborador.toLowerCase() === member.full_name.toLowerCase() ||
-          (member.username && b.colaborador.toLowerCase() === member.username.toLowerCase())
+          (b.colaborador || '').toLowerCase() === (member.full_name || '').toLowerCase() ||
+          (member.username && (b.colaborador || '').toLowerCase() === member.username.toLowerCase())
       );
       const dateLog = memberLogs.find((b) => b.fecha === selectedDate) || null;
 
@@ -443,8 +448,13 @@ export const TeamSupervisionView: React.FC<TeamSupervisionViewProps> = ({ curren
         : (currentIndividualBitacora?.actividades || []).filter((a) => !a.is_deleted);
     const act = targetList[index];
     if (act && typeof act.id === 'number') {
-      await api.updateActividadEstado(act.id, nuevoEstado);
-      loadAllTeamData();
+      try {
+        await api.updateActividadEstado(act.id, nuevoEstado);
+        loadAllTeamData(true);
+      } catch (err: any) {
+        setFeedbackMsg(err?.message || 'No se pudo actualizar el estado de la actividad.');
+        setTimeout(() => setFeedbackMsg(''), 4000);
+      }
     }
   };
 

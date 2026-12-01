@@ -23,6 +23,7 @@ import { api } from '../services/api';
 import { Evidencia } from '../types';
 import { alertDialog } from './DialogHost';
 import { sanitizeHtml } from './RichHtmlRenderer';
+import { escapeHtml, isSafeResourceUrl, toSafeExternalUrl } from '../utils/urlSafety';
 
 interface HtmlEditorProps {
   value: string;
@@ -56,7 +57,11 @@ export const HtmlEditor: React.FC<HtmlEditorProps> = ({
   // Mantener sincronizado el editor solo cuando el valor cambia externamente
   // (evita reescribir innerHTML mientras el usuario escribe y previene saltos del cursor al inicio).
   useEffect(() => {
-    if (editorRef.current && !isRawHtml) {
+    if (isRawHtml) {
+      lastEmittedHtmlRef.current = null;
+      return;
+    }
+    if (editorRef.current) {
       if (lastEmittedHtmlRef.current !== null && value === lastEmittedHtmlRef.current) {
         return;
       }
@@ -112,9 +117,11 @@ export const HtmlEditor: React.FC<HtmlEditorProps> = ({
       return;
     }
 
-    let urlToInsert = linkUrl.trim();
-    if (!/^https?:\/\//i.test(urlToInsert) && !/^mailto:/i.test(urlToInsert)) {
-      urlToInsert = 'https://' + urlToInsert;
+    const urlToInsert = toSafeExternalUrl(linkUrl);
+    if (!urlToInsert) {
+      setShowLinkModal(false);
+      void alertDialog('El enlace ingresado no utiliza un esquema seguro permitido (http, https o mailto).');
+      return;
     }
 
     const textToInsert = linkText.trim() || urlToInsert;
@@ -132,9 +139,7 @@ export const HtmlEditor: React.FC<HtmlEditorProps> = ({
       }
 
       // Crear enlace HTML seguro escapando atributos y texto visible
-      const escapeAttr = (s: string) =>
-        s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      const linkHtml = `<a href="${escapeAttr(urlToInsert)}" target="_blank" rel="noopener noreferrer" class="text-sky-600 dark:text-sky-400 underline font-semibold hover:opacity-80">${escapeAttr(textToInsert)}</a> `;
+      const linkHtml = `<a href="${escapeHtml(urlToInsert)}" target="_blank" rel="noopener noreferrer" class="text-sky-600 dark:text-sky-400 underline font-semibold hover:opacity-80">${escapeHtml(textToInsert)}</a> `;
       document.execCommand('insertHTML', false, linkHtml);
       handleContentChange();
     }
@@ -154,14 +159,19 @@ export const HtmlEditor: React.FC<HtmlEditorProps> = ({
       // Se inserta exclusivamente en el cuerpo enriquecido de la descripción
       // para evitar duplicidad de archivos con el contenedor de evidencias adjuntas.
 
-      // Insertar visualmente en el editor
+      // Insertar visualmente en el editor escapando URL y nombre de archivo
       if (editorRef.current && !isRawHtml) {
+        if (!isSafeResourceUrl(evidencia.url)) {
+          throw new Error('URL de archivo no permitida');
+        }
+        const safeUrl = escapeHtml(evidencia.url);
+        const safeNombre = escapeHtml(evidencia.nombre || 'archivo');
         editorRef.current.focus();
         if (file.type.startsWith('image/')) {
-          const imgHtml = `<p><img src="${evidencia.url}" alt="${evidencia.nombre}" class="max-h-56 rounded-xl my-2 border border-slate-200 dark:border-white/10 shadow-xs inline-block" /></p><br/>`;
+          const imgHtml = `<p><img src="${safeUrl}" alt="${safeNombre}" class="max-h-56 rounded-xl my-2 border border-slate-200 dark:border-white/10 shadow-xs inline-block" /></p><br/>`;
           document.execCommand('insertHTML', false, imgHtml);
         } else {
-          const linkHtml = `<p><a href="${evidencia.url}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1.5 px-3 py-1 my-1 bg-slate-100 dark:bg-white/10 text-slate-800 dark:text-cyan-300 rounded-lg text-xs font-semibold hover:bg-slate-200 dark:hover:bg-white/15 transition-all">📎 ${evidencia.nombre}</a></p><br/>`;
+          const linkHtml = `<p><a href="${safeUrl}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1.5 px-3 py-1 my-1 bg-slate-100 dark:bg-white/10 text-slate-800 dark:text-cyan-300 rounded-lg text-xs font-semibold hover:bg-slate-200 dark:hover:bg-white/15 transition-all">📎 ${safeNombre}</a></p><br/>`;
           document.execCommand('insertHTML', false, linkHtml);
         }
         handleContentChange();

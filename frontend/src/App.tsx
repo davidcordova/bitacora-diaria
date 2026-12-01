@@ -134,6 +134,20 @@ export function App() {
   const [moveToNotaTarget, setMoveToNotaTarget] = useState<{ actividad: Actividad; index: number } | null>(null);
   const [notasHoy, setNotasHoy] = useState<Nota[]>([]);
   const headerSaveTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const switchSeqRef = React.useRef(0);
+  const latestBitacoraRef = React.useRef<Bitacora>(bitacora);
+  latestBitacoraRef.current = bitacora;
+
+  const clearHeaderSaveTimer = useCallback(() => {
+    if (headerSaveTimerRef.current) {
+      clearTimeout(headerSaveTimerRef.current);
+      headerSaveTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => clearHeaderSaveTimer();
+  }, [clearHeaderSaveTimer]);
   useModalBehavior(quickCierreModalOpen, () => setQuickCierreModalOpen(false));
   const [lastSyncErrorMessage, setLastSyncErrorMessage] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<SystemNotification[]>(() => {
@@ -310,13 +324,15 @@ export function App() {
         const colab = effectiveUser?.full_name || bitacora.colaborador;
         const uid = effectiveUser?.id;
         setBitacora((prev) => {
+          if (prev.fecha !== targetFecha) return prev;
+          if (uid && prev.user_id && prev.user_id !== uid) return prev;
           const synced: Bitacora = {
             ...prev,
             id: res.bitacora_id || prev.id,
             tiempo_total_min: res.tiempo_total_min ?? prev.tiempo_total_min,
             actividades: res.bitacora_actividades,
           };
-          if (uid) lastSavedSignature.current = getBitacoraSignature(synced, colab, uid);
+          if (uid && !headerSaveTimerRef.current) lastSavedSignature.current = getBitacoraSignature(synced, colab, uid);
           return synced;
         });
       }
@@ -351,13 +367,15 @@ export function App() {
         const colab = effectiveUser?.full_name || bitacora.colaborador;
         const uid = effectiveUser?.id;
         setBitacora((prev) => {
+          if (prev.fecha !== targetFecha) return prev;
+          if (uid && prev.user_id && prev.user_id !== uid) return prev;
           const synced: Bitacora = {
             ...prev,
             id: res.bitacora_id || prev.id,
             tiempo_total_min: res.tiempo_total_min ?? prev.tiempo_total_min,
             actividades: res.bitacora_actividades,
           };
-          if (uid) lastSavedSignature.current = getBitacoraSignature(synced, colab, uid);
+          if (uid && !headerSaveTimerRef.current) lastSavedSignature.current = getBitacoraSignature(synced, colab, uid);
           return synced;
         });
       }
@@ -419,11 +437,13 @@ export function App() {
   const isLider = role === 'lider' || currentUser?.is_leader || isAdmin;
 
   useEffect(() => {
-    // If analista tries to access admin-only view, redirect to lista
+    // If analista tries to access admin/leader-only view, redirect to lista
     if (!isAdmin && viewMode === 'gestion') {
       setViewMode('lista');
+    } else if (!isLider && viewMode === 'equipo') {
+      setViewMode('lista');
     }
-  }, [role, viewMode, isAdmin]);
+  }, [role, viewMode, isAdmin, isLider]);
 
   // Sync user state
   useEffect(() => {
@@ -744,75 +764,78 @@ export function App() {
   const handleFieldChange = (field: keyof Bitacora, value: any) => {
     const effectiveUser = activeProxyUser || currentUser;
     const uid = effectiveUser?.id;
-    const colab = effectiveUser?.full_name || bitacora.colaborador;
+    const colab = effectiveUser?.full_name || latestBitacoraRef.current.colaborador;
 
-    setBitacora((prev) => {
-      const updated: Bitacora = { ...prev, [field]: value };
-      if (field === 'colaborador' && currentUser?.role === 'admin') {
-        const matched = users.find((u) => u.full_name.toLowerCase() === String(value).toLowerCase());
-        if (matched) {
-          updated.user_id = matched.id;
+    const updated: Bitacora = { ...latestBitacoraRef.current, [field]: value };
+    if (field === 'colaborador' && currentUser?.role === 'admin') {
+      const matched = users.find((u) => u.full_name.toLowerCase() === String(value).toLowerCase());
+      if (matched) {
+        updated.user_id = matched.id;
+      }
+    }
+    latestBitacoraRef.current = updated;
+    setBitacora(updated);
+
+    const isHeaderOnlyField =
+      field === 'hora_inicio' ||
+      field === 'area' ||
+      field === 'pendientes' ||
+      field === 'necesita_apoyo' ||
+      field === 'apoyo_detalle' ||
+      field === 'prioridad_siguiente';
+
+    // Si la bitácora ya existe en servidor y el cambio es solo de cabecera,
+    // enviamos PATCH ligero /api/bitacoras/:id/header sin re-subir el arreglo de actividades.
+    if (isHeaderOnlyField && isPersistedId(updated.id) && uid) {
+      lastSavedSignature.current = getBitacoraSignature(updated, colab, uid);
+      clearHeaderSaveTimer();
+      const snap = updated;
+      headerSaveTimerRef.current = setTimeout(async () => {
+        headerSaveTimerRef.current = null;
+        try {
+          setAutoSaveStatus('saving');
+          await api.updateBitacoraHeader({
+            id: Number(snap.id),
+            fecha: snap.fecha,
+            user_id: uid,
+            colaborador: colab,
+            hora_inicio: snap.hora_inicio,
+            area: snap.area,
+            pendientes: snap.pendientes,
+            necesita_apoyo: snap.necesita_apoyo,
+            apoyo_detalle: snap.apoyo_detalle,
+            prioridad_siguiente: snap.prioridad_siguiente,
+          });
+          setAutoSaveStatus('saved');
+          setLastSavedTime(new Date());
+        } catch (err: any) {
+          lastSavedSignature.current = '';
+          setAutoSaveStatus('error');
+          setLastSyncErrorMessage(err?.message || 'Error al guardar cabecera de bitácora');
         }
-      }
-
-      const isHeaderOnlyField =
-        field === 'hora_inicio' ||
-        field === 'area' ||
-        field === 'pendientes' ||
-        field === 'necesita_apoyo' ||
-        field === 'apoyo_detalle' ||
-        field === 'prioridad_siguiente';
-
-      // Si la bitácora ya existe en servidor y el cambio es solo de cabecera,
-      // enviamos PATCH ligero /api/bitacoras/:id/header sin re-subir el arreglo de actividades.
-      if (isHeaderOnlyField && isPersistedId(updated.id) && uid) {
-        lastSavedSignature.current = getBitacoraSignature(updated, colab, uid);
-        if (headerSaveTimerRef.current) clearTimeout(headerSaveTimerRef.current);
-        const snap = updated;
-        headerSaveTimerRef.current = setTimeout(async () => {
-          try {
-            setAutoSaveStatus('saving');
-            await api.updateBitacoraHeader({
-              id: Number(snap.id),
-              fecha: snap.fecha,
-              user_id: uid,
-              colaborador: colab,
-              hora_inicio: snap.hora_inicio,
-              area: snap.area,
-              pendientes: snap.pendientes,
-              necesita_apoyo: snap.necesita_apoyo,
-              apoyo_detalle: snap.apoyo_detalle,
-              prioridad_siguiente: snap.prioridad_siguiente,
-            });
-            setAutoSaveStatus('saved');
-            setLastSavedTime(new Date());
-          } catch (err: any) {
-            lastSavedSignature.current = '';
-            setAutoSaveStatus('error');
-            setLastSyncErrorMessage(err?.message || 'Error al guardar cabecera de bitácora');
-          }
-        }, 500);
-      }
-
-      return updated;
-    });
+      }, 500);
+    }
   };
 
   const handleDateChange = async (newDate: string) => {
     if (!newDate || newDate === bitacora.fecha) return;
+    clearHeaderSaveTimer();
     isSwitchingDateRef.current = true;
+    const mySeq = ++switchSeqRef.current;
 
     const effectiveUser = activeProxyUser || currentUser;
     const activeUid = effectiveUser?.id || bitacora.user_id;
     const activeName = effectiveUser?.full_name || bitacora.colaborador;
     const requestingUid = currentUser?.id;
 
-    // 1. Guardar la bitácora del día actual de forma segura antes de cambiar de fecha (inmediato en local, no bloquea UI)
+    // 1. Guardar la bitácora del día actual solo si hay cambios pendientes sin guardar
     if (bitacora.fecha && activeName) {
       const currentDraftKey = getDraftKey(activeUid, bitacora.fecha);
       localStorage.setItem(currentDraftKey, JSON.stringify(bitacora));
 
-      if (bitacora.actividades.length > 0 || bitacora.pendientes || bitacora.prioridad_siguiente) {
+      const hasPendingChanges =
+        getBitacoraSignature(bitacora, activeName, activeUid) !== lastSavedSignature.current;
+      if (hasPendingChanges && (bitacora.actividades.length > 0 || bitacora.pendientes || bitacora.prioridad_siguiente)) {
         api.saveBitacora({
           ...bitacora,
           colaborador: activeName,
@@ -824,6 +847,7 @@ export function App() {
     try {
       // 2. Consultar al backend por la bitácora de la nueva fecha
       const serverBitacoras = await api.getBitacoras(newDate, undefined, undefined, requestingUid, activeUid);
+      if (mySeq !== switchSeqRef.current) return;
       const serverMatch = serverBitacoras.find(
         (b) =>
           (b.user_id === activeUid ||
@@ -926,14 +950,18 @@ export function App() {
 
   // Alternar entre bitácora personal y Modo Apoyo
   const handleSelectProxyUser = async (targetUser: User | null) => {
-    // 1. Guardar de inmediato cualquier cambio de la bitácora activa en memoria
+    clearHeaderSaveTimer();
+    const mySeq = ++switchSeqRef.current;
+    // 1. Guardar de inmediato cualquier cambio pendiente de la bitácora activa en memoria
     const currentEffective = activeProxyUser || currentUser;
     if (currentEffective && bitacora.fecha) {
       localStorage.setItem(getDraftKey(currentEffective.id, bitacora.fecha), JSON.stringify(bitacora));
       if (!activeProxyUser) {
         localStorage.setItem('active_bitacora', JSON.stringify(bitacora));
       }
-      if (bitacora.actividades.length > 0) {
+      const hasPending =
+        getBitacoraSignature(bitacora, currentEffective.full_name, currentEffective.id) !== lastSavedSignature.current;
+      if (hasPending && bitacora.actividades.length > 0) {
         api.saveBitacora({
           ...bitacora,
           colaborador: currentEffective.full_name,
@@ -957,6 +985,7 @@ export function App() {
       setAutoSaveStatus('saving');
       // Consultar servidor con requesting_user_id real y target user_id correcto
       const serverBitacoras = await api.getBitacoras(targetDate, undefined, undefined, currentUser?.id, newTarget.id);
+      if (mySeq !== switchSeqRef.current) return;
       const serverMatch = serverBitacoras.find(
         (b) => (b.user_id === newTarget.id || b.colaborador.toLowerCase() === newTarget.full_name.toLowerCase()) && b.fecha === targetDate
       );
@@ -1022,8 +1051,19 @@ export function App() {
   const handleActivityRestoredFromPapelera = (restoredAct: any, bitacoraFecha?: string) => {
     refreshPapeleraCount();
     if (restoredAct?.id !== undefined) pendingDeletedIds.current.delete(String(restoredAct.id));
-    if (!bitacoraFecha || bitacoraFecha === bitacora.fecha) {
+    const matchesCurrentBitacora =
+      restoredAct?.bitacora_id && bitacora.id
+        ? Number(restoredAct.bitacora_id) === Number(bitacora.id)
+        : (!bitacoraFecha || bitacoraFecha === bitacora.fecha) &&
+          (restoredAct?.bitacora_user_id == null ||
+            bitacora.user_id == null ||
+            Number(restoredAct.bitacora_user_id) === Number(bitacora.user_id));
+
+    if (matchesCurrentBitacora) {
       setBitacora((prev) => {
+        if (restoredAct?.bitacora_id && prev.id && Number(restoredAct.bitacora_id) !== Number(prev.id)) {
+          return prev;
+        }
         const exists = prev.actividades.some((a) => a.id === restoredAct.id);
         const rawActs = exists
           ? prev.actividades.map((a) => (a.id === restoredAct.id ? { ...restoredAct, is_deleted: 0 } : a))
@@ -1035,8 +1075,10 @@ export function App() {
       });
       showToast('success', 'Actividad recuperada y añadida a tus actividades activas', 'Recuperada');
     } else {
-      showToast('info', `Actividad recuperada en la bitácora del ${bitacoraFecha}`, 'Restaurada');
-      reloadActiveBitacora();
+      showToast('info', `Actividad recuperada en la bitácora del ${bitacoraFecha || 'origen'}`, 'Restaurada');
+      if (!restoredAct?.bitacora_user_id || restoredAct.bitacora_user_id === bitacora.user_id) {
+        reloadActiveBitacora();
+      }
     }
   };
 
@@ -1063,6 +1105,7 @@ export function App() {
       }
       setBitacora((prev) => {
         if (prev.fecha !== targetFecha) return prev;
+        if (uid && prev.user_id && prev.user_id !== uid) return prev;
         const serverActs = res.bitacora_actividades || [];
         const serverUids = new Set(serverActs.map((a) => a.client_uid).filter(Boolean));
         const serverIds = new Set(serverActs.map((a) => String(a.id)));
@@ -1084,7 +1127,7 @@ export function App() {
           tiempo_total_min: res.tiempo_total_min ?? prev.tiempo_total_min,
           actividades: mergedActs,
         };
-        if (inflightExtras.length === 0) {
+        if (inflightExtras.length === 0 && !headerSaveTimerRef.current) {
           lastSavedSignature.current = getBitacoraSignature(synced, colab, uid);
         }
         return synced;
@@ -1134,7 +1177,7 @@ export function App() {
       ...bitacora,
       actividades: nextActs,
     };
-    if (uid) {
+    if (uid && !headerSaveTimerRef.current) {
       lastSavedSignature.current = getBitacoraSignature(nextBitacora, colab, uid);
     }
     setBitacora(nextBitacora);
@@ -1164,7 +1207,7 @@ export function App() {
       ...bitacora,
       actividades: [...bitacora.actividades, newAct],
     };
-    if (uid) {
+    if (uid && !headerSaveTimerRef.current) {
       lastSavedSignature.current = getBitacoraSignature(nextBitacora, colab, uid);
     }
     setBitacora(nextBitacora);
@@ -1210,7 +1253,7 @@ export function App() {
     const colab = effectiveUser?.full_name || bitacora.colaborador;
     const persisted = isPersistedId(current.id);
 
-    if (persisted && uid) {
+    if (persisted && uid && !headerSaveTimerRef.current) {
       // Suprimir el POST /api/bitacoras redundante del debounce: la edición viaja por PUT atómico
       lastSavedSignature.current = getBitacoraSignature(nextBitacora, colab, uid);
     }
@@ -1226,12 +1269,13 @@ export function App() {
         if (res.bitacora_actividades && res.bitacora_actividades.length > 0) {
           setBitacora((prev) => {
             if (prev.fecha !== previousBitacora.fecha) return prev;
+            if (uid && prev.user_id && prev.user_id !== uid) return prev;
             const synced: Bitacora = {
               ...prev,
               tiempo_total_min: res.tiempo_total_min ?? prev.tiempo_total_min,
               actividades: res.bitacora_actividades!,
             };
-            if (uid) {
+            if (uid && !headerSaveTimerRef.current) {
               lastSavedSignature.current = getBitacoraSignature(synced, colab, uid);
             }
             return synced;
@@ -1290,7 +1334,7 @@ export function App() {
     const colab = effectiveUser?.full_name || bitacora.colaborador;
     const persisted = isPersistedId(act.id);
 
-    if (persisted && uid) {
+    if (persisted && uid && !headerSaveTimerRef.current) {
       // Evitar doble escritura concurrente entre PATCH /estado y POST /api/bitacoras
       lastSavedSignature.current = getBitacoraSignature(nextBitacora, colab, uid);
     }
@@ -1305,12 +1349,13 @@ export function App() {
         if (res.bitacora_actividades && res.bitacora_actividades.length > 0) {
           setBitacora((prev) => {
             if (prev.fecha !== previousBitacora.fecha) return prev;
+            if (uid && prev.user_id && prev.user_id !== uid) return prev;
             const synced: Bitacora = {
               ...prev,
               tiempo_total_min: res.tiempo_total_min ?? prev.tiempo_total_min,
               actividades: res.bitacora_actividades!,
             };
-            if (uid) {
+            if (uid && !headerSaveTimerRef.current) {
               lastSavedSignature.current = getBitacoraSignature(synced, colab, uid);
             }
             return synced;
@@ -1356,7 +1401,7 @@ export function App() {
       ...bitacora,
       actividades: recalculateActivitiesNetDurations(filtered, targetFecha),
     };
-    if (persisted && uid) {
+    if (persisted && uid && !headerSaveTimerRef.current) {
       lastSavedSignature.current = getBitacoraSignature(nextBitacora, colab, uid);
     }
     setBitacora(nextBitacora);
@@ -1368,12 +1413,13 @@ export function App() {
         if (res.bitacora_actividades) {
           setBitacora((prev) => {
             if (prev.fecha !== targetFecha) return prev;
+            if (uid && prev.user_id && prev.user_id !== uid) return prev;
             const synced: Bitacora = {
               ...prev,
               tiempo_total_min: res.tiempo_total_min ?? prev.tiempo_total_min,
               actividades: res.bitacora_actividades!,
             };
-            if (uid) {
+            if (uid && !headerSaveTimerRef.current) {
               lastSavedSignature.current = getBitacoraSignature(synced, colab, uid);
             }
             return synced;
@@ -1486,23 +1532,37 @@ export function App() {
   };
 
   const handleLoadBitacora = (selected: Bitacora) => {
+    clearHeaderSaveTimer();
+    switchSeqRef.current += 1;
+    if (selected.user_id && currentUser && Number(selected.user_id) !== Number(currentUser.id)) {
+      const ownerUser =
+        users.find((u) => Number(u.id) === Number(selected.user_id)) ||
+        delegatedTargets.find((u) => Number(u.id) === Number(selected.user_id)) ||
+        null;
+      setActiveProxyUser(ownerUser);
+    } else {
+      setActiveProxyUser(null);
+    }
     setBitacora(selected);
     setViewMode('lista');
-    setIsGenerated(true);
+    setIsGenerated(isClosedEstado(selected.estado));
     setAutoSaveStatus('saved');
     lastSavedSignature.current = getBitacoraSignature(selected, selected.colaborador, selected.user_id);
     showToast('info', `Cargada bitácora del ${selected.fecha}`);
   };
 
-  const handleDeleteBitacora = async (id: number) => {
-    if (await confirmDialog('¿Deseas eliminar este registro del historial?')) {
-      try {
-        await api.deleteBitacora(id);
-        setHistorial((prev) => prev.filter((b) => b.id !== id));
-        showToast('info', 'Registro eliminado del historial');
-      } catch (err: any) {
-        showToast('error', err?.message || 'No se pudo eliminar el registro del historial');
-      }
+  const handleDeleteBitacora = async (id: number): Promise<boolean> => {
+    if (!(await confirmDialog('¿Deseas eliminar este registro del historial?'))) {
+      return false;
+    }
+    try {
+      await api.deleteBitacora(id);
+      setHistorial((prev) => prev.filter((b) => b.id !== id));
+      showToast('info', 'Registro eliminado del historial');
+      return true;
+    } catch (err: any) {
+      showToast('error', err?.message || 'No se pudo eliminar el registro del historial');
+      return false;
     }
   };
 
@@ -1536,6 +1596,8 @@ export function App() {
   };
 
   const handleLogout = () => {
+    clearHeaderSaveTimer();
+    switchSeqRef.current += 1;
     // 1. Limpiar usuario autenticado y token de sesión
     api.logout();
     pendingDeletedIds.current.clear();
@@ -2009,8 +2071,10 @@ export function App() {
             onClose={() => setPapeleraModalOpen(false)}
             currentUser={currentUser}
             onActivityRestored={handleActivityRestoredFromPapelera}
+            onPapeleraChanged={refreshPapeleraCount}
             currentBitacoraFecha={bitacora.fecha}
             currentBitacoraId={typeof bitacora.id === 'number' ? bitacora.id : undefined}
+            currentBitacoraUserId={(activeProxyUser || currentUser)?.id ?? null}
           />
         )}
 

@@ -145,10 +145,13 @@ def vault_unlocked():
 # ==================== RATE LIMIT DE LOGIN (tabla login_attempts creada en init_db) ====================
 
 def client_ip():
-    fwd = request.headers.get('X-Forwarded-For', '')
-    if fwd:
-        return fwd.split(',')[0].strip()
-    return request.remote_addr or ''
+    remote = request.remote_addr or ''
+    trust_proxy = (os.environ.get('TRUST_PROXY_HEADERS', '').strip() == '1') or remote in ('127.0.0.1', '::1')
+    if trust_proxy:
+        fwd = request.headers.get('X-Forwarded-For', '')
+        if fwd:
+            return fwd.split(',')[0].strip()
+    return remote
 
 
 def login_is_throttled(username):
@@ -275,6 +278,20 @@ _NH3_ATTRS = {
     'th': {'colspan', 'rowspan'},
 }
 _NH3_SCHEMES = {'http', 'https', 'mailto', 'tel', 'data'}
+_SAFE_DATA_IMAGE_RE = re.compile(r'^data:image/(?:png|jpeg|jpg|gif|webp);base64,[a-zA-Z0-9+/=\s]+$', re.I)
+
+
+def _nh3_attribute_filter(tag, attr, val):
+    if not isinstance(val, str):
+        return val
+    low = val.lstrip().lower()
+    if tag == 'a' and attr == 'href':
+        if low.startswith('data:') or low.startswith('javascript:') or low.startswith('vbscript:'):
+            return None
+    elif tag == 'img' and attr == 'src':
+        if low.startswith('data:') and not _SAFE_DATA_IMAGE_RE.match(val.strip()):
+            return None
+    return val
 
 
 def sanitize_rich_text(value):
@@ -282,7 +299,13 @@ def sanitize_rich_text(value):
     alterar fragmentos de código como `a < b` que escriben los usuarios de TI."""
     if not isinstance(value, str) or not _HTML_TAG_RE.search(value):
         return value
-    return nh3.clean(value, tags=_NH3_TAGS, attributes=_NH3_ATTRS, url_schemes=_NH3_SCHEMES)
+    return nh3.clean(
+        value,
+        tags=_NH3_TAGS,
+        attributes=_NH3_ATTRS,
+        url_schemes=_NH3_SCHEMES,
+        attribute_filter=_nh3_attribute_filter,
+    )
 
 
 def _sanitize_payload(node):
@@ -404,6 +427,7 @@ def register_security(app):
                 'is_mcp': True,
                 'mcp_mode': mode_or_err,
             }
+            _sanitize_request_body()
             return None
 
         if not token:
@@ -424,6 +448,10 @@ def register_security(app):
         if path.startswith('/api/mcp'):
             from routes.mcp_routes import get_or_init_mcp_settings
             cfg = get_or_init_mcp_settings()
+            if not cfg.get('enabled'):
+                return jsonify({'error': 'El servidor MCP está deshabilitado por el administrador.', 'code': 'mcp_disabled'}), 403
+            if user.get('role') != 'admin':
+                return jsonify({'error': 'Acceso MCP restringido a administradores.', 'code': 'mcp_forbidden'}), 403
             user['mcp_mode'] = cfg['access_mode']
         g.current_user = user
 

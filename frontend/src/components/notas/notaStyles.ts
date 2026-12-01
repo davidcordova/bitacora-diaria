@@ -1,5 +1,6 @@
 import { ChecklistItemNota, ColorAcentoNota, TipoNota, VisibilidadNota } from '../../types';
 import { stripHtml } from '../../utils/formatters';
+import { escapeHtml } from '../../utils/urlSafety';
 
 export const TIPOS_NOTA_CONFIG: Record<
   TipoNota,
@@ -136,8 +137,8 @@ export function buildPrefillFromNota(
   const desc = cleanBody
     ? bodyPlain && bodyPlain === titlePlain
       ? cleanBody
-      : `<p><strong>${nota.titulo}</strong></p>${cleanBody}`
-    : nota.titulo;
+      : `<p><strong>${escapeHtml(nota.titulo)}</strong></p>${cleanBody}`
+    : escapeHtml(nota.titulo);
   return {
     notaId: nota.id,
     notaTitulo: nota.titulo,
